@@ -11,7 +11,7 @@ android {
         applicationId "com.nahidalam.dualcalling"
         minSdk 26
         targetSdk 35
-        versionCode 39
+        versionCode 27
         versionName "2.1.1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
