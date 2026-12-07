@@ -1,5 +1,4 @@
 package com.nahidalam.dualcalling
-
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
 import android.content.Context
