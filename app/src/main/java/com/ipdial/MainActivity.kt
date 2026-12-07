@@ -847,7 +847,7 @@ fun IPDialApp(
 
     var showMenuBottomSheet by remember { mutableStateOf(false) }
 
-    UpdateCheckDialog()
+    InAppUpdateChecker()
 
     val showAccountSelection by vm.showAccountSelectionDialog.collectAsState()
     val pendingCallNumber by vm.pendingCallNumber.collectAsState()
