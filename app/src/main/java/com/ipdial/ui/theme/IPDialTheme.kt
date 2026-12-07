@@ -23,11 +23,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isUnspecified
 import com.ipdial.data.model.ThemeMode
+import com.ipdial.data.model.UiCornerStyle
+import com.ipdial.data.model.UiFontFamily
+import com.ipdial.data.model.UiLabSettings
 
 enum class GlassMode { None, Obsidian, Quartz }
 val LocalGlassMode = staticCompositionLocalOf { GlassMode.None }
@@ -756,6 +760,7 @@ fun glassTopBarColors(): TopAppBarColors {
 fun IPDialTheme(
     themeMode: ThemeMode = ThemeMode.System,
     fontMultiplier: Float = 1.0f,
+    uiLab: UiLabSettings = UiLabSettings(),
     content: @Composable () -> Unit
 ) {
     val systemDark = isSystemInDarkTheme()
@@ -785,26 +790,50 @@ fun IPDialTheme(
     }
 
     val multiplier = if (clampedFont.isFinite() && clampedFont > 0f) clampedFont else 1.0f
+    val chosenFontFamily = when (uiLab.fontFamily) {
+        UiFontFamily.SYSTEM -> FontFamily.Default
+        UiFontFamily.MODERN_SANS -> FontFamily.SansSerif
+        UiFontFamily.EDITORIAL_SERIF -> FontFamily.Serif
+        UiFontFamily.TECHNICAL_MONO -> FontFamily.Monospace
+    }
 
-    val scaledTypography = if (multiplier != 1.0f) {
+    val scaledTypography = if (multiplier != 1.0f || chosenFontFamily != FontFamily.Default) {
         Typography(
-            displayLarge = scaleTextStyle(IPDialTypography.displayLarge, multiplier),
-            displayMedium = scaleTextStyle(IPDialTypography.displayMedium, multiplier),
-            displaySmall = scaleTextStyle(IPDialTypography.displaySmall, multiplier),
-            headlineLarge = scaleTextStyle(IPDialTypography.headlineLarge, multiplier),
-            headlineMedium = scaleTextStyle(IPDialTypography.headlineMedium, multiplier),
-            headlineSmall = scaleTextStyle(IPDialTypography.headlineSmall, multiplier),
-            titleLarge = scaleTextStyle(IPDialTypography.titleLarge, multiplier),
-            titleMedium = scaleTextStyle(IPDialTypography.titleMedium, multiplier),
-            titleSmall = scaleTextStyle(IPDialTypography.titleSmall, multiplier),
-            bodyLarge = scaleTextStyle(IPDialTypography.bodyLarge, multiplier),
-            bodyMedium = scaleTextStyle(IPDialTypography.bodyMedium, multiplier),
-            bodySmall = scaleTextStyle(IPDialTypography.bodySmall, multiplier),
-            labelLarge = scaleTextStyle(IPDialTypography.labelLarge, multiplier),
-            labelMedium = scaleTextStyle(IPDialTypography.labelMedium, multiplier),
-            labelSmall = scaleTextStyle(IPDialTypography.labelSmall, multiplier),
+            displayLarge = styleWithScaleAndFont(IPDialTypography.displayLarge, multiplier, chosenFontFamily),
+            displayMedium = styleWithScaleAndFont(IPDialTypography.displayMedium, multiplier, chosenFontFamily),
+            displaySmall = styleWithScaleAndFont(IPDialTypography.displaySmall, multiplier, chosenFontFamily),
+            headlineLarge = styleWithScaleAndFont(IPDialTypography.headlineLarge, multiplier, chosenFontFamily),
+            headlineMedium = styleWithScaleAndFont(IPDialTypography.headlineMedium, multiplier, chosenFontFamily),
+            headlineSmall = styleWithScaleAndFont(IPDialTypography.headlineSmall, multiplier, chosenFontFamily),
+            titleLarge = styleWithScaleAndFont(IPDialTypography.titleLarge, multiplier, chosenFontFamily),
+            titleMedium = styleWithScaleAndFont(IPDialTypography.titleMedium, multiplier, chosenFontFamily),
+            titleSmall = styleWithScaleAndFont(IPDialTypography.titleSmall, multiplier, chosenFontFamily),
+            bodyLarge = styleWithScaleAndFont(IPDialTypography.bodyLarge, multiplier, chosenFontFamily),
+            bodyMedium = styleWithScaleAndFont(IPDialTypography.bodyMedium, multiplier, chosenFontFamily),
+            bodySmall = styleWithScaleAndFont(IPDialTypography.bodySmall, multiplier, chosenFontFamily),
+            labelLarge = styleWithScaleAndFont(IPDialTypography.labelLarge, multiplier, chosenFontFamily),
+            labelMedium = styleWithScaleAndFont(IPDialTypography.labelMedium, multiplier, chosenFontFamily),
+            labelSmall = styleWithScaleAndFont(IPDialTypography.labelSmall, multiplier, chosenFontFamily),
         )
     } else IPDialTypography
+
+    val scaledShapes = when (uiLab.cornerStyle) {
+        UiCornerStyle.COMPACT -> Shapes(
+            extraSmall = RoundedCornerShape(3.dp),
+            small = RoundedCornerShape(6.dp),
+            medium = RoundedCornerShape(8.dp),
+            large = RoundedCornerShape(10.dp),
+            extraLarge = RoundedCornerShape(16.dp),
+        )
+        UiCornerStyle.BALANCED -> IPDialShapes
+        UiCornerStyle.PILL -> Shapes(
+            extraSmall = RoundedCornerShape(8.dp),
+            small = RoundedCornerShape(14.dp),
+            medium = RoundedCornerShape(20.dp),
+            large = RoundedCornerShape(24.dp),
+            extraLarge = RoundedCornerShape(32.dp),
+        )
+    }
 
     // Status/nav bar icon tint
     val view = androidx.compose.ui.platform.LocalView.current
@@ -829,7 +858,7 @@ fun IPDialTheme(
         MaterialTheme(
             colorScheme = colors,
             typography  = scaledTypography,
-            shapes      = IPDialShapes
+            shapes      = scaledShapes
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 GlassBackground(mode = glassMode)
@@ -839,8 +868,15 @@ fun IPDialTheme(
     }
 }
 
-private fun scaleTextStyle(style: TextStyle, multiplier: Float): TextStyle {
+private fun styleWithScaleAndFont(
+    style: TextStyle,
+    multiplier: Float,
+    fontFamily: FontFamily
+): TextStyle {
     val fontSize: TextUnit = style.fontSize
-    return if (fontSize.isUnspecified) style
-    else style.copy(fontSize = fontSize * multiplier)
+    val scaledSize = if (fontSize.isUnspecified) fontSize else fontSize * multiplier
+    return style.copy(
+        fontSize = scaledSize,
+        fontFamily = if (fontFamily != FontFamily.Default) fontFamily else style.fontFamily
+    )
 }

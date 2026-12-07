@@ -7,12 +7,15 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -29,6 +32,8 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
@@ -51,8 +56,11 @@ import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import com.ipdial.NavDest
+import com.ipdial.data.model.AppLanguage
 import com.ipdial.data.model.CallSession
 import com.ipdial.data.model.CallState
+import com.ipdial.data.model.UiLabSettings
+import com.ipdial.data.model.UiNavBarStyle
 import com.ipdial.ui.theme.GlassBlurredButtonBackdrop
 import com.ipdial.ui.theme.GlassMode
 import com.ipdial.ui.theme.LocalGlassMode
@@ -73,6 +81,7 @@ fun FloatingPillNavBar(
     callSession: CallSession?,
     showFullIncomingScreen: Boolean,
     onOpenMenu: () -> Unit,
+    uiLab: UiLabSettings = UiLabSettings(),
     modifier: Modifier = Modifier
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -83,18 +92,67 @@ fun FloatingPillNavBar(
 
     if (!isMainScreen) return
 
-    val items = remember {
+    val isBengali = uiLab.language == AppLanguage.BENGALI
+    val items = remember(isBengali) {
         listOf(
-            PillNavItem("Recents", Icons.Default.Home, NavDest.Home.route),
-            PillNavItem("Keypad", Icons.Default.Dialpad, NavDest.Keypad.route),
-            PillNavItem("Contacts", Icons.Default.Contacts, NavDest.Contacts.route),
-            PillNavItem("Balance", Icons.Default.AccountBalanceWallet, NavDest.Balance.route)
+            PillNavItem(if (isBengali) "সাম্প্রতিক" else "Recents", Icons.Default.Home, NavDest.Home.route),
+            PillNavItem(if (isBengali) "কীপ্যাড" else "Keypad", Icons.Default.Dialpad, NavDest.Keypad.route),
+            PillNavItem(if (isBengali) "কন্টাক্ট" else "Contacts", Icons.Default.Contacts, NavDest.Contacts.route),
+            PillNavItem(if (isBengali) "ব্যালেন্স" else "Balance", Icons.Default.AccountBalanceWallet, NavDest.Balance.route)
         )
     }
 
     val glassMode = LocalGlassMode.current
     val isGlass = glassMode != GlassMode.None
     val isQuartz = glassMode == GlassMode.Quartz
+
+    if (uiLab.navBarStyle == UiNavBarStyle.DOCKED_BAR) {
+        NavigationBar(
+            windowInsets = WindowInsets.navigationBars,
+            containerColor = if (isGlass) MaterialTheme.colorScheme.surface.copy(alpha = 0.88f) else MaterialTheme.colorScheme.surface,
+            modifier = modifier.fillMaxWidth()
+        ) {
+            items.forEachIndexed { index, item ->
+                val selected = pagerState.currentPage == index
+                NavigationBarItem(
+                    selected = selected,
+                    onClick = {
+                        coroutineScope.launch { pagerState.animateScrollToPage(index) }
+                    },
+                    icon = { Icon(item.icon, contentDescription = item.title) },
+                    label = if (uiLab.showNavLabels || uiLab.navBarStyle == UiNavBarStyle.DOCKED_BAR) {
+                        { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    } else null,
+                    alwaysShowLabel = uiLab.showNavLabels,
+                    modifier = Modifier.testTag("nav_tab_${item.route}")
+                )
+            }
+            NavigationBarItem(
+                selected = false,
+                onClick = onOpenMenu,
+                icon = { Icon(Icons.Default.MoreHoriz, contentDescription = "Menu") },
+                label = if (uiLab.showNavLabels || uiLab.navBarStyle == UiNavBarStyle.DOCKED_BAR) {
+                    { Text(if (isBengali) "মেনু" else "Menu", maxLines = 1) }
+                } else null,
+                alwaysShowLabel = uiLab.showNavLabels,
+                modifier = Modifier.testTag("nav_menu_button")
+            )
+        }
+        return
+    }
+
+    val isCompactDock = uiLab.navBarStyle == UiNavBarStyle.COMPACT_DOCK
+    val showLabels = uiLab.showNavLabels && !isCompactDock
+    val pillWidth = when {
+        isCompactDock -> 186.dp
+        showLabels -> 252.dp
+        else -> 216.dp
+    }
+    val pillHeight = when {
+        isCompactDock -> 44.dp
+        showLabels -> 56.dp
+        else -> 50.dp
+    }
 
     val containerShape = RoundedCornerShape(28.dp)
     val containerBgColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)
@@ -142,8 +200,8 @@ fun FloatingPillNavBar(
         // 1. Compact Main Navigation Pill with Sliding Background Indicator
         Box(
             modifier = Modifier
-                .width(216.dp)
-                .height(50.dp)
+                .width(pillWidth)
+                .height(pillHeight)
         ) {
             if (isGlass) {
                 GlassBlurredButtonBackdrop(
@@ -238,12 +296,28 @@ fun FloatingPillNavBar(
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = item.icon,
-                                contentDescription = item.title,
-                                tint = contentColor,
-                                modifier = Modifier.size(iconSize)
-                            )
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = item.icon,
+                                    contentDescription = item.title,
+                                    tint = contentColor,
+                                    modifier = Modifier.size(if (showLabels) (18f + 2f * progress).dp else iconSize)
+                                )
+                                if (showLabels) {
+                                    Text(
+                                        text = item.title,
+                                        fontSize = 9.sp,
+                                        lineHeight = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontWeight = if (progress > 0.5f) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = contentColor
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -253,7 +327,7 @@ fun FloatingPillNavBar(
 
         // 2. Separate Rounded 3-Dot Button Beside the Navigation Pill
         Box(
-            modifier = Modifier.size(50.dp),
+            modifier = Modifier.size(pillHeight),
             contentAlignment = Alignment.Center
         ) {
             if (isGlass) {

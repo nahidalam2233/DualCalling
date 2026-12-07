@@ -16,8 +16,14 @@ import com.google.gson.JsonElement
 import com.google.gson.reflect.TypeToken
 import com.ipdial.R
 import java.lang.reflect.Type
+import com.ipdial.data.model.AudioLabMath
+import com.ipdial.data.model.AudioLabSettings
 import com.ipdial.data.model.BlockedNumber
 import com.ipdial.data.model.CallBlockMatcher
+import com.ipdial.data.model.CallingScreenLabSettings
+import com.ipdial.data.model.DialPadLabSettings
+import com.ipdial.data.model.DynamicIslandPolicy
+import com.ipdial.data.model.DynamicIslandSettings
 import com.ipdial.data.model.IncomingCallMode
 import com.ipdial.data.model.KeypadDesign
 import com.ipdial.data.model.PreferredCodec
@@ -26,6 +32,7 @@ import com.ipdial.data.model.SipAccount
 import com.ipdial.data.model.SpeedDialEntry
 import com.ipdial.data.model.ThemeMode
 import com.ipdial.data.model.TurnTransport
+import com.ipdial.data.model.UiLabSettings
 import com.ipdial.data.model.withSanitizedCodecs
 import com.ipdial.data.cirkle.CirkleLineAccount
 import com.ipdial.data.gp.GpLineAccount
@@ -124,6 +131,11 @@ class AccountRepository(private val context: Context) {
     private val speedDialKey = stringPreferencesKey("speed_dial_json")
     private val blockedNumbersKey = stringPreferencesKey("blocked_numbers_json")
     private val blockUnknownCallersKey = booleanPreferencesKey("block_unknown_callers")
+    private val audioLabKey = stringPreferencesKey("audio_lab_json")
+    private val dynamicIslandKey = stringPreferencesKey("dynamic_island_json")
+    private val dialPadLabKey = stringPreferencesKey("dial_pad_lab_json")
+    private val callingScreenLabKey = stringPreferencesKey("calling_screen_lab_json")
+    private val uiLabKey = stringPreferencesKey("ui_lab_json")
 
     val savedLabels: Flow<List<String>> = context.dataStore.data.map { prefs ->
         val json = prefs[savedLabelsKey] ?: "[]"
@@ -264,6 +276,47 @@ class AccountRepository(private val context: Context) {
     }
 
     val blockUnknownCallers: Flow<Boolean> = context.dataStore.data.map { it[blockUnknownCallersKey] ?: false }
+
+    val audioLabSettings: Flow<AudioLabSettings> = context.dataStore.data.map { prefs ->
+        val json = prefs[audioLabKey] ?: return@map AudioLabSettings()
+        runCatching {
+            val parsed = gson.fromJson(json, AudioLabSettings::class.java)
+            if (parsed != null) {
+                parsed.copy(
+                    micGainDb = parsed.micGainDb.coerceIn(AudioLabMath.MIN_MIC_DB, AudioLabMath.MAX_MIC_DB),
+                    earpieceDb = parsed.earpieceDb.coerceIn(AudioLabMath.MIN_OUTPUT_DB, AudioLabMath.MAX_OUTPUT_DB),
+                    speakerDb = parsed.speakerDb.coerceIn(AudioLabMath.MIN_OUTPUT_DB, AudioLabMath.MAX_OUTPUT_DB),
+                    bluetoothDb = parsed.bluetoothDb.coerceIn(AudioLabMath.MIN_OUTPUT_DB, AudioLabMath.MAX_OUTPUT_DB),
+                    headphonesDb = parsed.headphonesDb.coerceIn(AudioLabMath.MIN_OUTPUT_DB, AudioLabMath.MAX_OUTPUT_DB),
+                )
+            } else {
+                AudioLabSettings()
+            }
+        }.getOrDefault(AudioLabSettings())
+    }
+
+    val dynamicIslandSettings: Flow<DynamicIslandSettings> = context.dataStore.data.map { prefs ->
+        val json = prefs[dynamicIslandKey] ?: return@map DynamicIslandSettings()
+        runCatching {
+            val parsed = gson.fromJson(json, DynamicIslandSettings::class.java)
+            if (parsed != null) DynamicIslandPolicy.sanitize(parsed) else DynamicIslandSettings()
+        }.getOrDefault(DynamicIslandSettings())
+    }
+
+    val dialPadLabSettings: Flow<DialPadLabSettings> = context.dataStore.data.map { prefs ->
+        val json = prefs[dialPadLabKey] ?: return@map DialPadLabSettings()
+        runCatching { gson.fromJson(json, DialPadLabSettings::class.java) }.getOrNull() ?: DialPadLabSettings()
+    }
+
+    val callingScreenLabSettings: Flow<CallingScreenLabSettings> = context.dataStore.data.map { prefs ->
+        val json = prefs[callingScreenLabKey] ?: return@map CallingScreenLabSettings()
+        runCatching { gson.fromJson(json, CallingScreenLabSettings::class.java) }.getOrNull() ?: CallingScreenLabSettings()
+    }
+
+    val uiLabSettings: Flow<UiLabSettings> = context.dataStore.data.map { prefs ->
+        val json = prefs[uiLabKey] ?: return@map UiLabSettings()
+        runCatching { gson.fromJson(json, UiLabSettings::class.java) }.getOrNull() ?: UiLabSettings()
+    }
 
     val backupSettings: Flow<BackupSettings> = context.dataStore.data.map { prefs ->
         BackupSettings(
@@ -697,6 +750,44 @@ class AccountRepository(private val context: Context) {
         it[blockUnknownCallersKey] = enabled
     }
 
+    suspend fun saveAudioLabSettings(settings: AudioLabSettings) {
+        val sanitized = settings.copy(
+            micGainDb = settings.micGainDb.coerceIn(AudioLabMath.MIN_MIC_DB, AudioLabMath.MAX_MIC_DB),
+            earpieceDb = settings.earpieceDb.coerceIn(AudioLabMath.MIN_OUTPUT_DB, AudioLabMath.MAX_OUTPUT_DB),
+            speakerDb = settings.speakerDb.coerceIn(AudioLabMath.MIN_OUTPUT_DB, AudioLabMath.MAX_OUTPUT_DB),
+            bluetoothDb = settings.bluetoothDb.coerceIn(AudioLabMath.MIN_OUTPUT_DB, AudioLabMath.MAX_OUTPUT_DB),
+            headphonesDb = settings.headphonesDb.coerceIn(AudioLabMath.MIN_OUTPUT_DB, AudioLabMath.MAX_OUTPUT_DB),
+        )
+        context.dataStore.edit { prefs ->
+            prefs[audioLabKey] = gson.toJson(sanitized)
+        }
+    }
+
+    suspend fun saveDynamicIslandSettings(settings: DynamicIslandSettings) {
+        val sanitized = DynamicIslandPolicy.sanitize(settings)
+        context.dataStore.edit { prefs ->
+            prefs[dynamicIslandKey] = gson.toJson(sanitized)
+        }
+    }
+
+    suspend fun saveDialPadLabSettings(settings: DialPadLabSettings) {
+        context.dataStore.edit { prefs ->
+            prefs[dialPadLabKey] = gson.toJson(settings)
+        }
+    }
+
+    suspend fun saveCallingScreenLabSettings(settings: CallingScreenLabSettings) {
+        context.dataStore.edit { prefs ->
+            prefs[callingScreenLabKey] = gson.toJson(settings)
+        }
+    }
+
+    suspend fun saveUiLabSettings(settings: UiLabSettings) {
+        context.dataStore.edit { prefs ->
+            prefs[uiLabKey] = gson.toJson(settings)
+        }
+    }
+
     suspend fun setGlobalRingtone(uri: String?) {
         context.dataStore.edit { prefs ->
             if (uri == null) prefs.remove(ringtoneKey)
@@ -822,6 +913,11 @@ class AccountRepository(private val context: Context) {
             addProperty("openDialpadAtLaunch", prefs[openDialpadAtLaunchKey] ?: false)
             addProperty("groupSubsequentCalls", prefs[groupSubsequentCallsKey] ?: true)
             addProperty("disableProximitySensor", prefs[disableProximityKey] ?: false)
+            prefs[audioLabKey]?.let { addProperty("audioLabJson", it) }
+            prefs[dynamicIslandKey]?.let { addProperty("dynamicIslandJson", it) }
+            prefs[dialPadLabKey]?.let { addProperty("dialPadLabJson", it) }
+            prefs[callingScreenLabKey]?.let { addProperty("callingScreenLabJson", it) }
+            prefs[uiLabKey]?.let { addProperty("uiLabJson", it) }
             prefs[ringtoneKey]?.let { addProperty("globalRingtone", it) }
         }
     }
@@ -884,6 +980,26 @@ class AccountRepository(private val context: Context) {
             if (json.has("openDialpadAtLaunch")) prefs[openDialpadAtLaunchKey] = bool("openDialpadAtLaunch", false)
             if (json.has("groupSubsequentCalls")) prefs[groupSubsequentCallsKey] = bool("groupSubsequentCalls", true)
             if (json.has("disableProximitySensor")) prefs[disableProximityKey] = bool("disableProximitySensor", false)
+            if (json.has("audioLabJson")) {
+                val labStr = str("audioLabJson")
+                if (labStr.isNotBlank()) prefs[audioLabKey] = labStr
+            }
+            if (json.has("dynamicIslandJson")) {
+                val diStr = str("dynamicIslandJson")
+                if (diStr.isNotBlank()) prefs[dynamicIslandKey] = diStr
+            }
+            if (json.has("dialPadLabJson")) {
+                val dpStr = str("dialPadLabJson")
+                if (dpStr.isNotBlank()) prefs[dialPadLabKey] = dpStr
+            }
+            if (json.has("callingScreenLabJson")) {
+                val csStr = str("callingScreenLabJson")
+                if (csStr.isNotBlank()) prefs[callingScreenLabKey] = csStr
+            }
+            if (json.has("uiLabJson")) {
+                val uiStr = str("uiLabJson")
+                if (uiStr.isNotBlank()) prefs[uiLabKey] = uiStr
+            }
             if (json.has("globalRingtone")) {
                 val uri = str("globalRingtone")
                 if (uri.isNotBlank()) {

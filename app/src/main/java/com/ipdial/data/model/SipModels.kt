@@ -387,3 +387,436 @@ object CallBlockMatcher {
     }
 }
 
+// ── Audio Lab Models ────────────────────────────────────────────────
+
+enum class AudioOutputPreset(val label: String) {
+    AUTO("Auto"),
+    LOW("Low"),
+    MEDIUM("Medium"),
+    HIGH("High"),
+    MANUAL("Manual")
+}
+
+enum class MicProfilePreset(
+    val label: String,
+    val subtitle: String,
+    val gainDb: Int
+) {
+    AUTO("Auto (Recommended)", "Balanced loudness boost, auto gain and echo cancel", 0),
+    BOOSTED("Loud & Clear", "Extra +4 dB voice boost for noisy rooms or quiet mics", 4),
+    NATURAL("Natural", "Gentle pickup with minimal processing (-2 dB)", -2),
+    MANUAL("Manual", "Custom microphone dB gain and processing toggles", 0)
+}
+
+enum class AudioOutputRoute(val label: String) {
+    EARPIECE("Earpiece"),
+    SPEAKER("Loudspeaker"),
+    BLUETOOTH("Bluetooth"),
+    HEADPHONES("Headphones")
+}
+
+data class AudioLabSettings(
+    val micPreset: MicProfilePreset = MicProfilePreset.AUTO,
+    val micGainDb: Int = 0,
+    val outputPreset: AudioOutputPreset = AudioOutputPreset.AUTO,
+    val earpieceDb: Int = 2,
+    val speakerDb: Int = 5,
+    val bluetoothDb: Int = 2,
+    val headphonesDb: Int = 2,
+) {
+    fun dbForRoute(route: AudioOutputRoute): Int = when (route) {
+        AudioOutputRoute.EARPIECE -> earpieceDb
+        AudioOutputRoute.SPEAKER -> speakerDb
+        AudioOutputRoute.BLUETOOTH -> bluetoothDb
+        AudioOutputRoute.HEADPHONES -> headphonesDb
+    }
+}
+
+object AudioLabMath {
+    const val MIN_OUTPUT_DB = -6
+    const val MAX_OUTPUT_DB = 12
+    const val MIN_MIC_DB = -6
+    const val MAX_MIC_DB = 10
+
+    fun presetValues(preset: AudioOutputPreset): Map<AudioOutputRoute, Int> = when (preset) {
+        AudioOutputPreset.AUTO -> mapOf(
+            AudioOutputRoute.EARPIECE to 2,
+            AudioOutputRoute.SPEAKER to 5,
+            AudioOutputRoute.BLUETOOTH to 2,
+            AudioOutputRoute.HEADPHONES to 2,
+        )
+        AudioOutputPreset.LOW -> mapOf(
+            AudioOutputRoute.EARPIECE to 0,
+            AudioOutputRoute.SPEAKER to 1,
+            AudioOutputRoute.BLUETOOTH to 0,
+            AudioOutputRoute.HEADPHONES to 0,
+        )
+        AudioOutputPreset.MEDIUM -> mapOf(
+            AudioOutputRoute.EARPIECE to 2,
+            AudioOutputRoute.SPEAKER to 4,
+            AudioOutputRoute.BLUETOOTH to 2,
+            AudioOutputRoute.HEADPHONES to 2,
+        )
+        AudioOutputPreset.HIGH -> mapOf(
+            AudioOutputRoute.EARPIECE to 4,
+            AudioOutputRoute.SPEAKER to 8,
+            AudioOutputRoute.BLUETOOTH to 3,
+            AudioOutputRoute.HEADPHONES to 4,
+        )
+        AudioOutputPreset.MANUAL -> presetValues(AudioOutputPreset.AUTO)
+    }
+
+    fun applyOutputPreset(current: AudioLabSettings, preset: AudioOutputPreset): AudioLabSettings {
+        if (preset == AudioOutputPreset.MANUAL) {
+            return current.copy(outputPreset = AudioOutputPreset.MANUAL)
+        }
+        val values = presetValues(preset)
+        return current.copy(
+            outputPreset = preset,
+            earpieceDb = values.getValue(AudioOutputRoute.EARPIECE),
+            speakerDb = values.getValue(AudioOutputRoute.SPEAKER),
+            bluetoothDb = values.getValue(AudioOutputRoute.BLUETOOTH),
+            headphonesDb = values.getValue(AudioOutputRoute.HEADPHONES),
+        )
+    }
+
+    fun updateRouteDb(
+        current: AudioLabSettings,
+        route: AudioOutputRoute,
+        deltaDb: Int
+    ): AudioLabSettings {
+        val nextValue = (current.dbForRoute(route) + deltaDb).coerceIn(MIN_OUTPUT_DB, MAX_OUTPUT_DB)
+        return when (route) {
+            AudioOutputRoute.EARPIECE -> current.copy(outputPreset = AudioOutputPreset.MANUAL, earpieceDb = nextValue)
+            AudioOutputRoute.SPEAKER -> current.copy(outputPreset = AudioOutputPreset.MANUAL, speakerDb = nextValue)
+            AudioOutputRoute.BLUETOOTH -> current.copy(outputPreset = AudioOutputPreset.MANUAL, bluetoothDb = nextValue)
+            AudioOutputRoute.HEADPHONES -> current.copy(outputPreset = AudioOutputPreset.MANUAL, headphonesDb = nextValue)
+        }
+    }
+
+    fun resetRouteToAuto(current: AudioLabSettings, route: AudioOutputRoute): AudioLabSettings {
+        val autoValues = presetValues(AudioOutputPreset.AUTO)
+        val updated = when (route) {
+            AudioOutputRoute.EARPIECE -> current.copy(earpieceDb = autoValues.getValue(AudioOutputRoute.EARPIECE))
+            AudioOutputRoute.SPEAKER -> current.copy(speakerDb = autoValues.getValue(AudioOutputRoute.SPEAKER))
+            AudioOutputRoute.BLUETOOTH -> current.copy(bluetoothDb = autoValues.getValue(AudioOutputRoute.BLUETOOTH))
+            AudioOutputRoute.HEADPHONES -> current.copy(headphonesDb = autoValues.getValue(AudioOutputRoute.HEADPHONES))
+        }
+        val matchesAuto = AudioOutputRoute.entries.all { updated.dbForRoute(it) == autoValues.getValue(it) }
+        return if (matchesAuto) updated.copy(outputPreset = AudioOutputPreset.AUTO) else updated
+    }
+
+    fun applyMicPreset(current: AudioLabSettings, preset: MicProfilePreset): AudioLabSettings {
+        val nextDb = if (preset == MicProfilePreset.MANUAL) {
+            current.micGainDb.coerceIn(MIN_MIC_DB, MAX_MIC_DB)
+        } else {
+            preset.gainDb
+        }
+        return current.copy(micPreset = preset, micGainDb = nextDb)
+    }
+
+    fun formatDb(db: Int): String = if (db > 0) "+$db dB" else "$db dB"
+
+    fun dbToLinearMultiplier(db: Int): Float =
+        Math.pow(10.0, db / 20.0).toFloat()
+
+    fun effectiveMicGain(baseGain: Float, settings: AudioLabSettings): Float {
+        val clampedDb = settings.micGainDb.coerceIn(MIN_MIC_DB, MAX_MIC_DB)
+        return (baseGain * dbToLinearMultiplier(clampedDb)).coerceIn(0.25f, 3.0f)
+    }
+
+    fun effectiveRxFactor(
+        baseRxFactor: Float,
+        route: AudioOutputRoute,
+        settings: AudioLabSettings
+    ): Float {
+        val routeDb = settings.dbForRoute(route).coerceIn(MIN_OUTPUT_DB, MAX_OUTPUT_DB)
+        // +2 dB is the baseline (1.0x relative to DEFAULT_RX_VOLUME)
+        return (baseRxFactor * dbToLinearMultiplier(routeDb - 2)).coerceIn(0.5f, 6.0f)
+    }
+
+    fun simRouteDbToStreamIndex(routeDb: Int, minIndex: Int, maxIndex: Int): Int {
+        val safeMax = maxIndex.coerceAtLeast(1)
+        val safeMin = minIndex.coerceIn(0, safeMax)
+        val audibleFloor = if (safeMax >= 2) kotlin.math.max(safeMin, 1) else safeMin
+        val clampedDb = routeDb.coerceIn(MIN_OUTPUT_DB, MAX_OUTPUT_DB)
+        val targetFraction = (0.50f + clampedDb * 0.045f).coerceIn(0.15f, 1.0f)
+        val span = (safeMax - audibleFloor).coerceAtLeast(0)
+        return (audibleFloor + kotlin.math.round(span * targetFraction).toInt())
+            .coerceIn(audibleFloor, safeMax)
+    }
+
+    fun voiceVolumeFractionToStreamIndex(fraction: Float, minIndex: Int, maxIndex: Int): Int {
+        val safeMax = maxIndex.coerceAtLeast(1)
+        val safeMin = minIndex.coerceIn(0, safeMax)
+        val clamped = fraction.coerceIn(0f, 1f)
+        val span = (safeMax - safeMin).coerceAtLeast(0)
+        return (safeMin + kotlin.math.round(span * clamped).toInt()).coerceIn(safeMin, safeMax)
+    }
+
+    fun voiceStreamIndexToFraction(index: Int, minIndex: Int, maxIndex: Int): Float {
+        val safeMax = maxIndex.coerceAtLeast(1)
+        val safeMin = minIndex.coerceIn(0, safeMax)
+        val span = (safeMax - safeMin)
+        if (span <= 0) return 1f
+        return ((index - safeMin).toFloat() / span.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun manualFractionToSipRxFactor(fraction: Float): Float {
+        val clamped = fraction.coerceIn(0f, 1f)
+        // Keep a quiet audible floor at 0% (0.35f), nominal 4.2f near 65%, and crisp boost up to 6.0f at 100%
+        return if (clamped <= 0.65f) {
+            0.35f + (clamped / 0.65f) * (4.2f - 0.35f)
+        } else {
+            4.2f + ((clamped - 0.65f) / 0.35f) * (6.0f - 4.2f)
+        }
+    }
+}
+
+enum class DynamicIslandStyle(val label: String, val subtitle: String) {
+    CLASSIC_PILL("Classic Pill", "Matte obsidian capsule with crisp controls"),
+    TRANSLUCENT_GLASS("Translucent Glass", "Frosted dark border with soft edge highlight"),
+    ACCENT_GLOW("Accent Glow", "Subtle glowing rim matched to your accent color")
+}
+
+enum class DynamicIslandSize(
+    val label: String,
+    val collapsedWidthDp: Int,
+    val collapsedHeightDp: Int,
+    val expandedWidthDp: Int
+) {
+    COMPACT("Compact", 204, 38, 296),
+    BALANCED("Balanced", 232, 44, 326),
+    LARGE("Large", 260, 50, 352)
+}
+
+enum class DynamicIslandAccent(val label: String, val colorArgb: Long) {
+    EMERALD("Emerald", 0xFF10B981),
+    OCEAN("Ocean", 0xFF3B82F6),
+    VIOLET("Violet", 0xFF8B5CF6),
+    AMBER("Amber", 0xFFF59E0B),
+    CRIMSON("Crimson", 0xFFEF4444)
+}
+
+enum class DynamicIslandShowWhen(val label: String, val subtitle: String) {
+    OUTSIDE_APP("When outside DualCalling", "Appears when you switch to other apps during a call"),
+    ALWAYS_ON_CALL("Always during calls", "Shown on top of DualCalling and other apps")
+}
+
+data class DynamicIslandSettings(
+    val enabled: Boolean = false,
+    val style: DynamicIslandStyle = DynamicIslandStyle.CLASSIC_PILL,
+    val size: DynamicIslandSize = DynamicIslandSize.BALANCED,
+    val accent: DynamicIslandAccent = DynamicIslandAccent.EMERALD,
+    val showWhen: DynamicIslandShowWhen = DynamicIslandShowWhen.OUTSIDE_APP,
+    val opacity: Float = 0.94f,
+    val topMarginDp: Int = 10,
+    val offsetXFraction: Float = 0f,
+    val offsetYDp: Int = 0,
+    val showWaveform: Boolean = true,
+    val showTimer: Boolean = true,
+    val showLineBadge: Boolean = true,
+    val expandOnTap: Boolean = true
+)
+
+object DynamicIslandPolicy {
+    const val MIN_OPACITY = 0.65f
+    const val MAX_OPACITY = 1.0f
+    const val MIN_TOP_MARGIN_DP = 0
+    const val MAX_TOP_MARGIN_DP = 72
+    const val MIN_OFFSET_Y_DP = -40
+    const val MAX_OFFSET_Y_DP = 420
+    const val MIN_OFFSET_X_FRACTION = -0.35f
+    const val MAX_OFFSET_X_FRACTION = 0.35f
+
+    fun sanitize(settings: DynamicIslandSettings): DynamicIslandSettings = settings.copy(
+        opacity = settings.opacity.coerceIn(MIN_OPACITY, MAX_OPACITY),
+        topMarginDp = settings.topMarginDp.coerceIn(MIN_TOP_MARGIN_DP, MAX_TOP_MARGIN_DP),
+        offsetXFraction = settings.offsetXFraction.coerceIn(MIN_OFFSET_X_FRACTION, MAX_OFFSET_X_FRACTION),
+        offsetYDp = settings.offsetYDp.coerceIn(MIN_OFFSET_Y_DP, MAX_OFFSET_Y_DP)
+    )
+
+    fun isSessionActive(session: CallSession?): Boolean =
+        session != null && session.state != CallState.DISCONNECTED && session.state != CallState.IDLE
+
+    fun shouldShowOverlay(
+        settings: DynamicIslandSettings,
+        hasOverlayPermission: Boolean,
+        session: CallSession?,
+        isMainActivityForeground: Boolean,
+        isCallActivityForeground: Boolean,
+        isPreviewActive: Boolean
+    ): Boolean {
+        if (!hasOverlayPermission) return false
+        if (isPreviewActive) return true
+        if (!settings.enabled) return false
+        if (!isSessionActive(session)) return false
+        return when (settings.showWhen) {
+            DynamicIslandShowWhen.ALWAYS_ON_CALL -> !isCallActivityForeground
+            DynamicIslandShowWhen.OUTSIDE_APP -> !isMainActivityForeground && !isCallActivityForeground
+        }
+    }
+
+    fun formatDurationMmSs(seconds: Long): String {
+        val safe = seconds.coerceAtLeast(0L)
+        val mins = safe / 60L
+        val secs = safe % 60L
+        return "%02d:%02d".format(mins, secs)
+    }
+}
+
+// ── Appearance & Language Labs Models ───────────────────────────────
+
+enum class DialPadKeySize(val label: String, val scaleFactor: Float) {
+    COMPACT("Compact", 0.88f),
+    STANDARD("Standard", 1.0f),
+    LARGE("Large", 1.12f)
+}
+
+enum class DialPadKeyShape(val label: String) {
+    MODEL_DEFAULT("Follow Model"),
+    CIRCLE("Circle"),
+    SQUIRCLE("Squircle"),
+    PILL("Soft Pill")
+}
+
+enum class DialPadCallButtonStyle(val label: String) {
+    CLASSIC("Classic Pill"),
+    WIDE_BAR("Wide Call Bar"),
+    COMPACT_CIRCLE("Compact Circle")
+}
+
+enum class DialPadPressEffect(val label: String) {
+    BOUNCE("Soft Bounce"),
+    GLOW("Accent Flash"),
+    CRISP("Crisp Ripple")
+}
+
+data class DialPadLabSettings(
+    val keySize: DialPadKeySize = DialPadKeySize.STANDARD,
+    val keyShape: DialPadKeyShape = DialPadKeyShape.MODEL_DEFAULT,
+    val callButtonStyle: DialPadCallButtonStyle = DialPadCallButtonStyle.CLASSIC,
+    val pressEffect: DialPadPressEffect = DialPadPressEffect.BOUNCE,
+    val showSubLetters: Boolean = true,
+    val showSpeedDialBadge: Boolean = true,
+)
+
+enum class CallingScreenLayout(val label: String, val subtitle: String) {
+    CLASSIC("Classic Card", "Centered caller card with 3×2 control dock"),
+    MINIMAL("Minimal Air", "Borderless caller focus with compact spacing"),
+    IMMERSIVE("Immersive", "Bold full-bleed caller stage with frosted dock")
+}
+
+enum class CallingTimerStyle(val label: String) {
+    STANDARD("Bold Classic"),
+    LIVE_PILL("Live Green Pill"),
+    COMPACT_MONO("Tabular Mono")
+}
+
+enum class CallingBorderStyle(val label: String) {
+    SOFT("Soft Ring"),
+    ACCENT_GLOW("Accent Glow"),
+    CRISP_OUTLINE("Crisp Border"),
+    NONE("Borderless")
+}
+
+data class CallingScreenLabSettings(
+    val layout: CallingScreenLayout = CallingScreenLayout.CLASSIC,
+    val timerStyle: CallingTimerStyle = CallingTimerStyle.STANDARD,
+    val borderStyle: CallingBorderStyle = CallingBorderStyle.SOFT,
+    val showWaveform: Boolean = true,
+    val showHdBadge: Boolean = true,
+    val showLineBadge: Boolean = true,
+)
+
+enum class UiFontFamily(val label: String, val sampleTag: String) {
+    SYSTEM("System Default", "Clean native UI"),
+    MODERN_SANS("Modern Sans", "Balanced geometric feel"),
+    EDITORIAL_SERIF("Editorial Serif", "Warm classic readability"),
+    TECHNICAL_MONO("Tech Mono", "Crisp fixed-width precision")
+}
+
+enum class UiCornerStyle(val label: String, val baseCornerDp: Int) {
+    COMPACT("Crisp", 8),
+    BALANCED("Balanced", 14),
+    PILL("Soft Pill", 22)
+}
+
+enum class UiNavBarStyle(val label: String, val subtitle: String) {
+    FLOATING_PILL("Floating Pill", "Signature floating dock + 3-dot menu"),
+    DOCKED_BAR("Docked Bar", "Full-width Material 3 bottom bar"),
+    COMPACT_DOCK("Compact Dock", "Minimalist condensed floating bar")
+}
+
+enum class AppLanguage(val label: String, val nativeSubtitle: String, val code: String) {
+    SYSTEM("System Default", "Follow device language", "sys"),
+    ENGLISH("English", "English interface", "en"),
+    BENGALI("বাংলা (Bengali)", "বাংলা ইন্টারফেস", "bn")
+}
+
+data class UiLabSettings(
+    val fontFamily: UiFontFamily = UiFontFamily.SYSTEM,
+    val cornerStyle: UiCornerStyle = UiCornerStyle.BALANCED,
+    val navBarStyle: UiNavBarStyle = UiNavBarStyle.FLOATING_PILL,
+    val showNavLabels: Boolean = false,
+    val language: AppLanguage = AppLanguage.SYSTEM,
+)
+
+object AppearanceLabPolicy {
+    fun clampedKeySize(baseDp: Float, scale: DialPadKeySize, minDp: Float = 40f, maxDp: Float = 92f): Float =
+        (baseDp * scale.scaleFactor).coerceIn(minDp, maxDp)
+
+    fun effectiveCornerDp(style: UiCornerStyle, cardOffsetDp: Int = 2): Int =
+        (style.baseCornerDp + cardOffsetDp).coerceIn(4, 28)
+
+    fun shouldShowDockedLabels(settings: UiLabSettings): Boolean =
+        settings.navBarStyle == UiNavBarStyle.DOCKED_BAR || settings.showNavLabels
+}
+
+// ── Call Conference & Multi-Call Models ───────────────────────────────
+
+data class ConferenceParticipant(
+    val id: String,
+    val callId: Int? = null,
+    val displayName: String,
+    val number: String,
+    val state: CallState = CallState.CONFIRMED,
+    val isOnHold: Boolean = false,
+    val isMuted: Boolean = false,
+    val isPrimary: Boolean = false,
+    val isConferenceChild: Boolean = false,
+    val canDisconnect: Boolean = true,
+    val canSeparate: Boolean = false,
+)
+
+data class MultiCallState(
+    val participants: List<ConferenceParticipant> = emptyList(),
+    val isConference: Boolean = false,
+    val canAddCall: Boolean = false,
+    val canMergeConference: Boolean = false,
+    val canSwapCalls: Boolean = false,
+)
+
+object CallConferencePolicy {
+    fun buildMultiCallSummary(state: MultiCallState): String {
+        val count = state.participants.size
+        return when {
+            state.isConference && count >= 2 -> "Conference ($count callers)"
+            state.isConference -> "Conference call"
+            count >= 2 -> "$count calls active • Ready to merge"
+            else -> ""
+        }
+    }
+
+    fun canMergeCalls(participants: List<ConferenceParticipant>, isAlreadyFullConference: Boolean): Boolean {
+        if (isAlreadyFullConference && participants.none { it.isOnHold }) return false
+        val liveCount = participants.count { it.state == CallState.CONFIRMED }
+        return liveCount >= 2 && participants.size >= 2
+    }
+
+    fun canSwapTwoCalls(participants: List<ConferenceParticipant>, isConference: Boolean): Boolean {
+        if (isConference) return false
+        val confirmedOrHeld = participants.filter { it.state == CallState.CONFIRMED }
+        return confirmedOrHeld.size >= 2
+    }
+}

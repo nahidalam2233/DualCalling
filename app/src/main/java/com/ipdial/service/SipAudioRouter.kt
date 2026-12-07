@@ -6,6 +6,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.util.Log
+import com.ipdial.data.model.AudioOutputRoute
 
 class SipAudioRouter(
     private val context: Context,
@@ -46,7 +47,24 @@ class SipAudioRouter(
         }
     }
 
+    fun isWiredHeadphonesConnected(): Boolean {
+        return try {
+            val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            devices.any {
+                it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        it.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET)
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun routeAudioToEarpiece() {
+        SipAudioController.updateActiveOutputRoute(
+            if (isWiredHeadphonesConnected()) AudioOutputRoute.HEADPHONES else AudioOutputRoute.EARPIECE
+        )
         val session = SipEngine.callSession.value
         if (session != null && session.callId >= 0) {
             val connection = SipConnectionService.getConnection(session.callId)
@@ -74,6 +92,13 @@ class SipAudioRouter(
     }
 
     fun routeAudioToSpeaker(on: Boolean) {
+        SipAudioController.updateActiveOutputRoute(
+            when {
+                on -> AudioOutputRoute.SPEAKER
+                isWiredHeadphonesConnected() -> AudioOutputRoute.HEADPHONES
+                else -> AudioOutputRoute.EARPIECE
+            }
+        )
         val session = SipEngine.callSession.value
         if (session != null && session.callId >= 0) {
             val connection = SipConnectionService.getConnection(session.callId)
@@ -151,6 +176,7 @@ class SipAudioRouter(
 
 
     fun routeAudioToBluetooth() {
+        SipAudioController.updateActiveOutputRoute(AudioOutputRoute.BLUETOOTH)
         val session = SipEngine.callSession.value
         if (session != null && session.callId >= 0) {
             val connection = SipConnectionService.getConnection(session.callId)

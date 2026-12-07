@@ -44,6 +44,13 @@ class IPDialApplication : Application() {
             android.util.Log.e("IPDialApp", "Failed to force enable MainActivity: ${e.message}", e)
         }
 
+        // Initialize Dynamic Island system overlay manager
+        try {
+            com.ipdial.service.DynamicIslandOverlayManager.init(this)
+        } catch (e: Throwable) {
+            android.util.Log.e("IPDialApp", "Failed to initialize DynamicIslandOverlayManager: ${e.message}", e)
+        }
+
         CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             // Sync icon alias on startup
             try {

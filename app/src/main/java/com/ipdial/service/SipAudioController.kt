@@ -1,6 +1,9 @@
 package com.ipdial.service
 
 import android.util.Log
+import com.ipdial.data.model.AudioLabMath
+import com.ipdial.data.model.AudioLabSettings
+import com.ipdial.data.model.AudioOutputRoute
 import com.ipdial.data.model.CallSession
 import com.ipdial.data.model.CallState
 import com.ipdial.util.DeviceUtil
@@ -25,6 +28,38 @@ object SipAudioController {
      */
     const val DEFAULT_RX_VOLUME = 4.2f
 
+    @Volatile
+    private var audioLabSettings: AudioLabSettings = AudioLabSettings()
+
+    @Volatile
+    private var currentOutputRoute: AudioOutputRoute = AudioOutputRoute.EARPIECE
+
+    fun updateAudioLabSettings(settings: AudioLabSettings) {
+        audioLabSettings = settings
+        reapplyAudioLabGainsToActiveCall()
+    }
+
+    fun updateActiveOutputRoute(route: AudioOutputRoute) {
+        if (currentOutputRoute != route) {
+            currentOutputRoute = route
+            reapplyAudioLabGainsToActiveCall()
+        }
+    }
+
+    fun resolveCurrentMicGain(): Float {
+        val baseGain = if (DeviceUtil.isEmulator()) MIC_GAIN_EMULATOR else MIC_GAIN_REAL
+        return AudioLabMath.effectiveMicGain(baseGain, audioLabSettings)
+    }
+
+    fun resolveCurrentRxPjsipLevel(baseFactor: Float = DEFAULT_RX_VOLUME): Float {
+        val effectiveFactor = AudioLabMath.effectiveRxFactor(
+            baseRxFactor = baseFactor,
+            route = currentOutputRoute,
+            settings = audioLabSettings
+        )
+        return callVolumeToPjsipLevel(effectiveFactor)
+    }
+
     /** DTMF digits keyed while the call media was not yet ACTIVE (CALLING/EARLY or
      * re-INVITE unhold), flushed by [flushPendingDtmf] once the audio path is up. */
     private val pendingDtmfChars = java.util.Collections.synchronizedList(mutableListOf<Char>())
@@ -44,11 +79,42 @@ object SipAudioController {
      */
     fun callVolumeToPjsipLevel(factor: Float): Float = (factor / 3f).coerceIn(0f, 2f)
 
+    fun reapplyAudioLabGainsToActiveCall() {
+        val session = SipEngine._callSession.value ?: return
+        if (session.callId < 0) return
+        SipEngine.runOnPjsipThread {
+            SipEngine.registerCurrentThreadEx()
+            SipEngine.callMap[session.callId]?.let { call ->
+                try {
+                    val ci = call.info
+                    val txGain = if (session.isMuted) 0f else resolveCurrentMicGain()
+                    val rxLevel = resolveCurrentRxPjsipLevel(session.rxVolume)
+                    for (i in 0 until ci.media.size.toInt()) {
+                        val mi = ci.media.get(i)
+                        if (mi.type == pjmedia_type.PJMEDIA_TYPE_AUDIO &&
+                            mi.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE) {
+                            val aud = AudioMedia.typecastFromMedia(call.getMedia(mi.index.toLong()))
+                            aud.adjustTxLevel(txGain)
+                            aud.adjustRxLevel(rxLevel)
+                        }
+                    }
+                } catch (e: Throwable) {
+                    SipEngine.logEx("reapplyAudioLabGainsToActiveCall failed: ${e.message}", true)
+                }
+            }
+        }
+    }
+
     fun setMute(muted: Boolean) {
         SipEngine.runOnPjsipThread {
             SipEngine.registerCurrentThreadEx()
-            SipEngine._callSession.value?.let { session ->
-                SipEngine.callMap[session.callId]?.let { call ->
+            val targetIds = if (SipEngine.isSipConferenceActive) {
+                SipEngine.sipSessions.keys.toList()
+            } else {
+                listOfNotNull(SipEngine._callSession.value?.callId)
+            }
+            targetIds.forEach { callId ->
+                SipEngine.callMap[callId]?.let { call ->
                     try {
                         val ci = call.info
                         for (i in 0 until ci.media.size.toInt()) {
@@ -56,38 +122,46 @@ object SipAudioController {
                             if (mi.type == pjmedia_type.PJMEDIA_TYPE_AUDIO &&
                                 mi.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE) {
                                 val aud = AudioMedia.typecastFromMedia(call.getMedia(mi.index.toLong()))
-                                if (muted) {
-                                    // Empirically, adjustTxLevel controls mic → remote (verified live).
-                                    aud.adjustTxLevel(0f)
-                                } else {
-                                    val isEmulator = DeviceUtil.isEmulator()
-                                    val baseGain = if (isEmulator) MIC_GAIN_EMULATOR else MIC_GAIN_REAL
-                                    aud.adjustTxLevel(baseGain)
-                                }
+                                aud.adjustTxLevel(if (muted) 0f else resolveCurrentMicGain())
                             }
                         }
-                        SipEngine._callSession.value = session.copy(isMuted = muted)
+                        SipEngine.sipSessions[callId]?.let { cur ->
+                            SipEngine.sipSessions[callId] = cur.copy(isMuted = muted)
+                        }
                     } catch (e: Throwable) {
                         SipEngine.logEx("setMute failed: ${e.message}", true)
                     }
                 }
             }
+            SipEngine.syncSipMultiCallState()
         }
     }
 
     fun setSpeaker(enabled: Boolean) {
         SipEngine.logEx("setSpeaker: $enabled", false)
-        SipEngine._callSession.value = SipEngine._callSession.value?.copy(isSpeaker = enabled)
+        SipEngine._callSession.value?.let { cur ->
+            SipEngine.sipSessions[cur.callId]?.let { leg ->
+                SipEngine.sipSessions[cur.callId] = leg.copy(isSpeaker = enabled)
+            }
+            SipEngine._callSession.value = cur.copy(isSpeaker = enabled)
+        }
     }
 
     fun setCallVolume(factor: Float) {
         SipEngine.runOnPjsipThread {
             SipEngine.registerCurrentThreadEx()
             SipEngine.logEx("Adjusting call volume (listening) to factor: $factor", false)
-            val level = callVolumeToPjsipLevel(factor)
-            SipEngine._callSession.value?.let { session ->
-                SipEngine._callSession.value = session.copy(rxVolume = factor)
-                SipEngine.callMap[session.callId]?.let { call ->
+            val level = resolveCurrentRxPjsipLevel(factor)
+            val targetIds = if (SipEngine.isSipConferenceActive) {
+                SipEngine.sipSessions.keys.toList()
+            } else {
+                listOfNotNull(SipEngine._callSession.value?.callId)
+            }
+            targetIds.forEach { callId ->
+                SipEngine.sipSessions[callId]?.let { cur ->
+                    SipEngine.sipSessions[callId] = cur.copy(rxVolume = factor)
+                }
+                SipEngine.callMap[callId]?.let { call ->
                     try {
                         val ci = call.info
                         for (i in 0 until ci.media.size.toInt()) {
@@ -95,9 +169,6 @@ object SipAudioController {
                             if (mi.type == pjmedia_type.PJMEDIA_TYPE_AUDIO &&
                                 mi.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE) {
                                 val aud = AudioMedia.typecastFromMedia(call.getMedia(mi.index.toLong()))
-                                // Empirically, adjustRxLevel controls remote → us (listening volume); adjustTxLevel
-                                // controls mic → remote. (Verified live: v1.1.5 used adjustRxLevel for volume,
-                                // remote could hear us; the swap in v1.1.6 broke remote audio.)
                                 aud.adjustRxLevel(level)
                             }
                         }
@@ -106,6 +177,7 @@ object SipAudioController {
                     }
                 }
             }
+            SipEngine.syncSipMultiCallState()
         }
     }
 
@@ -242,28 +314,32 @@ object SipAudioController {
     fun holdCall(onHold: Boolean) {
         SipEngine.runOnPjsipThread {
             SipEngine.registerCurrentThreadEx()
-            SipEngine._callSession.value?.let { session ->
-                SipEngine.callMap[session.callId]?.let { call ->
+            val targetIds = if (SipEngine.isSipConferenceActive) {
+                SipEngine.sipSessions.keys.toList()
+            } else {
+                listOfNotNull(SipEngine._callSession.value?.callId)
+            }
+            targetIds.forEach { callId ->
+                val session = SipEngine.sipSessions[callId] ?: SipEngine._callSession.value ?: return@forEach
+                SipEngine.callMap[callId]?.let { call ->
                     try {
                         val prm = CallOpParam()
                         if (onHold) {
                             call.setHold(prm)
-                            SipEngine._callSession.value = session.copy(isOnHold = true)
+                            SipEngine.sipSessions[callId] = session.copy(isOnHold = true)
                         } else {
-                            // Re-INVITE to unhold; pjsip does not always re-fire
-                            // onCallMediaState after the reintive completes, so we
-                            // Reopen the device first, then restore the media bridge.
                             call.reinvite(prm)
-                            SipEngine._callSession.value = session.copy(isOnHold = false)
+                            SipEngine.sipSessions[callId] = session.copy(isOnHold = false)
                             SipEngine.forceAudioDevicesForCall()
                             SipEngine.forceEcForCallAudio()
-                            SipEngine.reconnectAudioPathForCall(session.callId)
+                            SipEngine.reconnectAudioPathForCall(callId)
                         }
                     } catch (e: Throwable) {
                         SipEngine.logEx("holdCall failed: ${e.message}", true)
                     }
                 }
             }
+            SipEngine.syncSipMultiCallState()
         }
     }
 }

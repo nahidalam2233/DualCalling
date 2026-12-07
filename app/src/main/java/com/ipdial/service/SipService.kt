@@ -324,6 +324,13 @@ class SipService : Service() {
         observeCallState()
 
         scope.launch {
+            repo.audioLabSettings.collect { settings ->
+                SipAudioController.updateAudioLabSettings(settings)
+                com.ipdial.service.sim.SimCallManager.updateAudioLabSettings(settings)
+            }
+        }
+
+        scope.launch {
             while (true) {
                 delay(10_000)
                 try {

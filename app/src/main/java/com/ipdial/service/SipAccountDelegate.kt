@@ -196,7 +196,7 @@ class SipAccountDelegate(
                             direction = CallDirection.INCOMING,
                             state = CallState.INCOMING
                         )
-                        _callSession.value = session
+                        SipEngine.registerIncomingSipSession(session)
 
                         val handler = SipEngine.onIncomingCall
                         if (handler == null) {
@@ -207,9 +207,7 @@ class SipAccountDelegate(
                         log("Failed to process incoming call info: ${e.message}", true)
                         synchronized(SipEngine.pjsipLock) { call.delete() }
                         callMap.remove(callId)
-                        if (_callSession.value?.callId == callId) {
-                            _callSession.value = null
-                        }
+                        SipEngine.handleSipCallDisconnected(callId, 0, null)
                     }
                 } catch (e: Throwable) {
                     log("onIncomingCall failed: ${e.message}", true)

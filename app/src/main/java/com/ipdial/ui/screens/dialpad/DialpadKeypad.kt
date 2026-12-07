@@ -40,6 +40,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.draw.scale
+import com.ipdial.data.model.AppearanceLabPolicy
+import com.ipdial.data.model.DialPadKeyShape
+import com.ipdial.data.model.DialPadLabSettings
+import com.ipdial.data.model.DialPadPressEffect
 import com.ipdial.data.model.KeypadDesign
 import com.ipdial.ui.theme.ForestGreen
 import com.ipdial.ui.theme.GlassBlurredButtonBackdrop
@@ -71,6 +82,7 @@ fun DialpadKeypad(
     showDigits: Boolean = true,
     speedDialDigits: Set<Int> = emptySet(),
     onSpeedDialLongPress: ((Int) -> Unit)? = null,
+    dialPadLab: DialPadLabSettings = DialPadLabSettings(),
 ) {
     val haptic = LocalHapticFeedback.current
     val glassMode = LocalGlassMode.current
@@ -79,8 +91,10 @@ fun DialpadKeypad(
     val isWide = configuration.screenWidthDp > 600
     val isLandscape = configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
     val horizontalPadding = if (isWide && !isLandscape) (configuration.screenWidthDp * 0.2f).dp else 64.dp
-    val baseKeySize = if (isWide) 80.dp else if (isLandscape) 52.dp else 68.dp
-    val baseGridHeight = if (isWide) 64.dp else if (isLandscape) 40.dp else 52.dp
+    val baseKeySizeDp = if (isWide) 80f else if (isLandscape) 52f else 68f
+    val baseGridHeightDp = if (isWide) 64f else if (isLandscape) 40f else 52f
+    val baseKeySize = AppearanceLabPolicy.clampedKeySize(baseKeySizeDp, dialPadLab.keySize, 42f, 88f).dp
+    val baseGridHeight = AppearanceLabPolicy.clampedKeySize(baseGridHeightDp, dialPadLab.keySize, 38f, 76f).dp
     val baseRowSpacing = if (isWide) 16.dp else if (isLandscape) 6.dp else 10.dp
 
     // When placed in a side pane (landscape two-pane), scale sizing down so the
@@ -91,6 +105,18 @@ fun DialpadKeypad(
         maxOf(44.dp, minOf(52.dp, (paneWidth - 48.dp - rowSpacing * 2) / 3f))
     } else baseKeySize
     val gridHeight = if (paneWidth != null) 52.dp else baseGridHeight
+
+    val resolvedRoundedShape = when (dialPadLab.keyShape) {
+        DialPadKeyShape.MODEL_DEFAULT, DialPadKeyShape.CIRCLE -> CircleShape
+        DialPadKeyShape.SQUIRCLE -> RoundedCornerShape(18.dp)
+        DialPadKeyShape.PILL -> RoundedCornerShape(26.dp)
+    }
+    val resolvedOneHandShape = when (dialPadLab.keyShape) {
+        DialPadKeyShape.MODEL_DEFAULT -> RoundedCornerShape(18.dp)
+        DialPadKeyShape.CIRCLE -> CircleShape
+        DialPadKeyShape.SQUIRCLE -> RoundedCornerShape(14.dp)
+        DialPadKeyShape.PILL -> RoundedCornerShape(26.dp)
+    }
 
     if (design == KeypadDesign.Rounded) {
         Column(
@@ -125,10 +151,12 @@ fun DialpadKeypad(
                         }
                         DialKeyRounded(
                             digit = digit,
-                            subLabel = sub,
+                            subLabel = if (dialPadLab.showSubLetters) sub else "",
                             keySize = keySize,
+                            shape = resolvedRoundedShape,
+                            pressEffect = dialPadLab.pressEffect,
                             showDigit = showDigits,
-                            hasSpeedDial = hasSpeedDial,
+                            hasSpeedDial = hasSpeedDial && dialPadLab.showSpeedDialBadge,
                             onClick = {
                                 if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onKeyPress(digit[0])
@@ -188,10 +216,10 @@ fun DialpadKeypad(
 
                 RotaryKey(
                     digit = digit,
-                    subLabel = sub,
+                    subLabel = if (dialPadLab.showSubLetters) sub else "",
                     keySize = keyRadius,
                     showDigit = showDigits,
-                    hasSpeedDial = hasSpeedDial,
+                    hasSpeedDial = hasSpeedDial && dialPadLab.showSpeedDialBadge,
                     onClick = {
                         if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onKeyPress(digit[0])
@@ -287,12 +315,20 @@ fun DialpadKeypad(
                                 }
                                 else -> null
                             }
+                            val scaledOneHandHeight = AppearanceLabPolicy.clampedKeySize(
+                                oneHandHeight.value,
+                                dialPadLab.keySize,
+                                40f,
+                                68f
+                            ).dp
                             DialKeyOneHand(
                                 digit = digit,
-                                subLabel = sub,
-                                height = oneHandHeight,
+                                subLabel = if (dialPadLab.showSubLetters) sub else "",
+                                height = scaledOneHandHeight,
+                                shape = resolvedOneHandShape,
+                                pressEffect = dialPadLab.pressEffect,
                                 showDigit = showDigits,
-                                hasSpeedDial = hasSpeedDial,
+                                hasSpeedDial = hasSpeedDial && dialPadLab.showSpeedDialBadge,
                                 onClick = {
                                     if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onKeyPress(digit[0])
@@ -346,10 +382,11 @@ fun DialpadKeypad(
                         }
                         DialKey(
                             digit = digit,
-                            subLabel = sub,
+                            subLabel = if (dialPadLab.showSubLetters) sub else "",
                             height = gridHeight,
+                            pressEffect = dialPadLab.pressEffect,
                             showDigit = showDigits,
-                            hasSpeedDial = hasSpeedDial,
+                            hasSpeedDial = hasSpeedDial && dialPadLab.showSpeedDialBadge,
                             onClick = {
                                 if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onKeyPress(digit[0])
@@ -382,11 +419,24 @@ fun DialKeyRounded(
     onLongClick: (() -> Unit)? = null,
     showDigit: Boolean = true,
     hasSpeedDial: Boolean = false,
+    shape: androidx.compose.ui.graphics.Shape = CircleShape,
+    pressEffect: DialPadPressEffect = DialPadPressEffect.BOUNCE,
     modifier: Modifier = Modifier
 ) {
     val isGlass = LocalGlassMode.current != GlassMode.None
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && pressEffect == DialPadPressEffect.BOUNCE) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 600f),
+        label = "key_bounce"
+    )
+    val glowHighlight = pressed && pressEffect == DialPadPressEffect.GLOW
+
     Box(
-        modifier = modifier.height(keySize),
+        modifier = modifier
+            .height(keySize)
+            .scale(scale),
         contentAlignment = Alignment.Center
     ) {
         Box(
@@ -395,7 +445,7 @@ fun DialKeyRounded(
         ) {
             if (isGlass) {
                 GlassBlurredButtonBackdrop(
-                    shape = CircleShape,
+                    shape = shape,
                     modifier = Modifier.matchParentSize(),
                     fillBlurRadius = 10.dp,
                     edgeBlurRadius = 14.dp,
@@ -403,12 +453,18 @@ fun DialKeyRounded(
                 )
             }
             Surface(
-                shape = CircleShape,
-                color = if (isGlass) Color.Transparent else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                shape = shape,
+                color = when {
+                    glowHighlight -> MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+                    isGlass -> Color.Transparent
+                    else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                },
                 modifier = Modifier
                     .matchParentSize()
-                    .clip(CircleShape)
+                    .clip(shape)
                     .combinedClickable(
+                        interactionSource = interactionSource,
+                        indication = androidx.compose.material3.ripple(),
                         onClick = onClick,
                         onLongClick = onLongClick
                     )
@@ -550,19 +606,31 @@ fun DialKey(
     onLongClick: (() -> Unit)? = null,
     showDigit: Boolean = true,
     hasSpeedDial: Boolean = false,
+    pressEffect: DialPadPressEffect = DialPadPressEffect.BOUNCE,
     modifier: Modifier = Modifier
 ) {
     val glassMode = LocalGlassMode.current
-    val glassCellFill = when (glassMode) {
-        GlassMode.Quartz -> Color.White.copy(alpha = 0.16f)
-        GlassMode.Obsidian -> Color.White.copy(alpha = 0.04f)
-        GlassMode.None -> Color.Transparent
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && pressEffect == DialPadPressEffect.BOUNCE) 0.94f else 1f,
+        animationSpec = spring(dampingRatio = 0.7f, stiffness = 600f),
+        label = "grid_key_bounce"
+    )
+    val glassCellFill = when {
+        pressed && pressEffect == DialPadPressEffect.GLOW -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+        glassMode == GlassMode.Quartz -> Color.White.copy(alpha = 0.16f)
+        glassMode == GlassMode.Obsidian -> Color.White.copy(alpha = 0.04f)
+        else -> Color.Transparent
     }
     Box(
         modifier = modifier
             .height(height)
+            .scale(scale)
             .background(glassCellFill)
             .combinedClickable(
+                interactionSource = interactionSource,
+                indication = androidx.compose.material3.ripple(),
                 onClick = onClick,
                 onLongClick = onLongClick
             ),
@@ -614,12 +682,22 @@ fun DialKeyOneHand(
     onLongClick: (() -> Unit)? = null,
     showDigit: Boolean = true,
     hasSpeedDial: Boolean = false,
+    shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(18.dp),
+    pressEffect: DialPadPressEffect = DialPadPressEffect.BOUNCE,
     modifier: Modifier = Modifier
 ) {
     val isGlass = LocalGlassMode.current != GlassMode.None
-    val shape = RoundedCornerShape(18.dp)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && pressEffect == DialPadPressEffect.BOUNCE) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 600f),
+        label = "one_hand_key_bounce"
+    )
     Box(
-        modifier = modifier.height(height),
+        modifier = modifier
+            .height(height)
+            .scale(scale),
         contentAlignment = Alignment.Center
     ) {
         if (isGlass) {
@@ -633,11 +711,17 @@ fun DialKeyOneHand(
         }
         Surface(
             shape = shape,
-            color = if (isGlass) Color.Transparent else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+            color = when {
+                pressed && pressEffect == DialPadPressEffect.GLOW -> MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+                isGlass -> Color.Transparent
+                else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .clip(shape)
                 .combinedClickable(
+                    interactionSource = interactionSource,
+                    indication = androidx.compose.material3.ripple(),
                     onClick = onClick,
                     onLongClick = onLongClick
                 )

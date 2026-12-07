@@ -17,11 +17,17 @@ import android.telecom.VideoProfile
 import android.util.Log
 import com.ipdial.AppState
 import com.ipdial.data.model.AudioDeviceMode
+import com.ipdial.data.model.AudioLabMath
+import com.ipdial.data.model.AudioLabSettings
+import com.ipdial.data.model.AudioOutputRoute
+import com.ipdial.data.model.CallConferencePolicy
 import com.ipdial.data.model.CallDirection
 import com.ipdial.data.model.CallLogEntry
 import com.ipdial.data.model.CallSession
 import com.ipdial.data.model.CallState
 import com.ipdial.data.model.CallTransport
+import com.ipdial.data.model.ConferenceParticipant
+import com.ipdial.data.model.MultiCallState
 import com.ipdial.data.repository.AccountRepository
 import com.ipdial.data.repository.CallLogRepository
 import com.ipdial.data.repository.ContactsRepository
@@ -45,11 +51,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Manages active cellular SIM calls delivered by Telecom to [SimInCallService],
- * exposing unified [CallSession] & audio state for IPDial's Compose call UI.
+ * Manages active cellular SIM calls & conferences delivered by Telecom to [SimInCallService],
+ * exposing unified [CallSession], [MultiCallState], and audio state for DualCalling's Compose UI.
  */
 object SimCallManager {
 
@@ -57,18 +65,33 @@ object SimCallManager {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val callIdSeq = AtomicInteger(10000)
 
+    private data class SimCallMeta(
+        val callId: Int,
+        val callLogId: String,
+        val startedAtMs: Long,
+        @Volatile var confirmedAtMs: Long = 0L,
+        @Volatile var wasConfirmed: Boolean = false,
+        @Volatile var wasHdAudio: Boolean = false,
+        @Volatile var loggedCallLogId: String? = null,
+        @Volatile var resolvedContactName: String? = null,
+        @Volatile var vibrated: Boolean = false,
+        @Volatile var negotiatedCodec: String? = null,
+        @Volatile var initialDirection: CallDirection = CallDirection.OUTGOING,
+        @Volatile var initialNumber: String = "",
+        @Volatile var initialLineLabel: String = "SIM"
+    )
+
     @Volatile private var inCallService: InCallService? = null
     @Volatile private var activeCall: Call? = null
-    @Volatile private var activeCallback: Call.Callback? = null
+    private val trackedCalls = CopyOnWriteArrayList<Call>()
+    private val trackedCallbacks = ConcurrentHashMap<Call, Call.Callback>()
+    private val callMetaMap = ConcurrentHashMap<Call, SimCallMeta>()
+    private val childResolvedNames = ConcurrentHashMap<String, String>()
+
     @Volatile private var ringtonePlayer: SipRingtonePlayer? = null
     @Volatile private var wakeLockManager: SipWakeLockManager? = null
     @Volatile private var appContext: Context? = null
 
-    @Volatile private var wasConfirmed: Boolean = false
-    @Volatile private var wasHdAudio: Boolean = false
-    @Volatile private var confirmedAtMs: Long = 0L
-    @Volatile private var loggedCallLogId: String? = null
-    @Volatile private var vibratedForCallId: Int = -1
     @Volatile private var supportedRouteMask: Int = CallAudioState.ROUTE_EARPIECE or CallAudioState.ROUTE_SPEAKER
 
     @Volatile private var pendingOutgoingNumber: String = ""
@@ -77,8 +100,18 @@ object SimCallManager {
     @Volatile private var pendingPreviewCanceled: Boolean = false
     private var pendingPreviewWatchdogJob: kotlinx.coroutines.Job? = null
 
+    @Volatile private var audioLabSettings: AudioLabSettings = AudioLabSettings()
+    @Volatile private var simEcEnabled: Boolean = true
+    @Volatile private var simNsEnabled: Boolean = true
+    @Volatile private var simAgcEnabled: Boolean = true
+    @Volatile private var manualVolumeAdjustedInCall: Boolean = false
+    @Volatile private var lastAppliedSimRoute: AudioOutputRoute? = null
+
     private val _callSession = MutableStateFlow<CallSession?>(null)
     val callSession: StateFlow<CallSession?> = _callSession.asStateFlow()
+
+    private val _multiCallState = MutableStateFlow(MultiCallState())
+    val multiCallState: StateFlow<MultiCallState> = _multiCallState.asStateFlow()
 
     private val _pendingAccountSelection = MutableStateFlow<PendingSimSelection?>(null)
     val pendingAccountSelection: StateFlow<PendingSimSelection?> = _pendingAccountSelection.asStateFlow()
@@ -89,9 +122,34 @@ object SimCallManager {
     private val _hasBluetoothDevice = MutableStateFlow(false)
     val hasBluetoothDevice: StateFlow<Boolean> = _hasBluetoothDevice.asStateFlow()
 
+    fun updateAudioLabSettings(settings: AudioLabSettings) {
+        audioLabSettings = settings
+        manualVolumeAdjustedInCall = false
+        val ctx = appContext ?: return
+        if (hasActiveCall() && _callSession.value?.state == CallState.CONFIRMED) {
+            applyAudioLabToSimCall(ctx, lastAppliedSimRoute ?: resolveSimOutputRoute(null, ctx), forceVolume = true)
+        }
+    }
+
+    fun updateMicProcessingSettings(ec: Boolean, ns: Boolean, agc: Boolean) {
+        simEcEnabled = ec
+        simNsEnabled = ns
+        simAgcEnabled = agc
+        val ctx = appContext ?: return
+        if (hasActiveCall() && _callSession.value?.state == CallState.CONFIRMED) {
+            applySimMicAudioHints(ctx)
+        }
+    }
+
+    fun markManualVolumeAdjusted() {
+        manualVolumeAdjustedInCall = true
+    }
+
     fun hasActiveCall(): Boolean {
         val session = _callSession.value
-        return activeCall != null && session != null && session.state != CallState.DISCONNECTED
+        return (activeCall != null || trackedCalls.isNotEmpty()) &&
+            session != null &&
+            session.state != CallState.DISCONNECTED
     }
 
     fun recordPendingOutgoing(number: String, handle: PhoneAccountHandle) {
@@ -107,7 +165,7 @@ object SimCallManager {
         displayName: String,
         simLine: SimLine
     ) {
-        if (activeCall != null) return
+        if (activeCall != null || trackedCalls.isNotEmpty()) return
         pendingPreviewCanceled = false
         pendingPreviewWatchdogJob?.cancel()
         val callId = callIdSeq.incrementAndGet()
@@ -137,7 +195,7 @@ object SimCallManager {
         )
         pendingPreviewWatchdogJob = scope.launch {
             delay(8_000L)
-            if (activeCall == null && _callSession.value?.callId == callId) {
+            if (activeCall == null && trackedCalls.isEmpty() && _callSession.value?.callId == callId) {
                 cancelPendingOutgoingPreview()
             }
         }
@@ -146,9 +204,10 @@ object SimCallManager {
     fun cancelPendingOutgoingPreview() {
         pendingPreviewWatchdogJob?.cancel()
         pendingPreviewWatchdogJob = null
-        if (activeCall == null) {
+        if (activeCall == null && trackedCalls.isEmpty()) {
             pendingPreviewCanceled = true
             _callSession.value = null
+            _multiCallState.value = MultiCallState()
             appContext?.let { cancelIncomingNotification(it) }
             CallPresentationTracker.onCallEndedCleanup()
         }
@@ -163,6 +222,7 @@ object SimCallManager {
             val ctx = appContext
             if (ctx != null) {
                 val resolvedLabel = SimPhoneAccountHelper.resolveLabelForHandle(ctx, handle)
+                callMetaMap[call]?.initialLineLabel = resolvedLabel
                 _callSession.value = _callSession.value?.copy(
                     accountId = handle.id,
                     lineLabel = resolvedLabel
@@ -202,22 +262,26 @@ object SimCallManager {
 
     fun onCallAdded(service: InCallService, call: Call) {
         onServiceBound(service)
-        if (activeCall === call) return
         val ctx = service.applicationContext
-
         val rawState = getTelecomState(call)
         val number = extractNumber(call)
+
         if (UssdHelper.isUssdCode(number) ||
             rawState == Call.STATE_DISCONNECTED ||
             rawState == Call.STATE_DISCONNECTING
         ) {
             Log.d(TAG, "Ignoring transient USSD/disconnected Telecom call: number=$number state=$rawState")
-            cancelPendingOutgoingPreview()
+            if (trackedCalls.isEmpty()) cancelPendingOutgoingPreview()
+            return
+        }
+
+        if (trackedCalls.any { it === call }) {
+            handleStateUpdate(ctx, call, rawState)
             return
         }
 
         val direction = resolveDirection(call, rawState)
-        if (pendingPreviewCanceled && direction == CallDirection.OUTGOING &&
+        if (pendingPreviewCanceled && trackedCalls.isEmpty() && direction == CallDirection.OUTGOING &&
             (System.currentTimeMillis() - pendingOutgoingAtMs) in 0L..5_000L
         ) {
             pendingPreviewCanceled = false
@@ -231,122 +295,89 @@ object SimCallManager {
         pendingPreviewWatchdogJob = null
 
         val existingPreview = _callSession.value?.takeIf {
-            activeCall == null &&
+            trackedCalls.isEmpty() &&
+                activeCall == null &&
                 it.transport == CallTransport.SIM &&
                 it.direction == CallDirection.OUTGOING &&
                 direction == CallDirection.OUTGOING
         }
 
-        activeCallback?.let { prevCb ->
-            try {
-                activeCall?.unregisterCallback(prevCb)
-            } catch (_: Throwable) {}
-        }
-
-        activeCall = call
-        wasConfirmed = false
-        wasHdAudio = false
-        confirmedAtMs = 0L
-        loggedCallLogId = null
-        vibratedForCallId = -1
-
-        val callerDisplay = call.details?.callerDisplayName?.takeIf { it.isNotBlank() }
-            ?: existingPreview?.remoteDisplayName?.takeIf { it.isNotBlank() }
-            ?: number
+        val isHd = com.ipdial.service.CallAudioQualityHelper.isTelecomHdAudio(call.details)
         val lineLabel = SimPhoneAccountHelper.resolveLabelForHandle(ctx, call.details?.accountHandle)
             .takeIf { it.isNotBlank() && it != "SIM" }
             ?: existingPreview?.lineLabel
             ?: SimPhoneAccountHelper.resolveLabelForHandle(ctx, call.details?.accountHandle)
-        val callId = existingPreview?.callId ?: callIdSeq.incrementAndGet()
-        val callLogId = existingPreview?.callLogId ?: UUID.randomUUID().toString()
-        val startedAtMs = existingPreview?.startedAtMs ?: System.currentTimeMillis()
-        val mappedState = mapTelecomState(rawState, direction)
 
-        val isHd = com.ipdial.service.CallAudioQualityHelper.isTelecomHdAudio(call.details)
-        if (isHd) wasHdAudio = true
-
-        val initialSession = CallSession(
-            callId = callId,
-            accountId = call.details?.accountHandle?.id ?: existingPreview?.accountId ?: "sim",
-            remoteUri = number.ifBlank { existingPreview?.remoteUri.orEmpty() },
-            remoteDisplayName = callerDisplay,
-            direction = direction,
-            state = mappedState,
-            isOnHold = rawState == Call.STATE_HOLDING,
-            callLogId = callLogId,
-            startedAtMs = startedAtMs,
-            transport = CallTransport.SIM,
-            lineLabel = lineLabel,
-            isHdAudio = isHd
+        val meta = SimCallMeta(
+            callId = existingPreview?.callId ?: callIdSeq.incrementAndGet(),
+            callLogId = existingPreview?.callLogId ?: UUID.randomUUID().toString(),
+            startedAtMs = existingPreview?.startedAtMs ?: System.currentTimeMillis(),
+            wasHdAudio = isHd,
+            negotiatedCodec = if (isHd) "HD Voice (VoLTE)" else null,
+            initialDirection = direction,
+            initialNumber = number.ifBlank { existingPreview?.remoteUri.orEmpty() },
+            initialLineLabel = lineLabel
         )
-        _callSession.value = initialSession
-        CallPresentationTracker.onCallStarted(
-            session = initialSession,
-            isMainActivityForeground = AppState.isMainActivityForeground
-        )
+        callMetaMap[call] = meta
+        trackedCalls.add(call)
 
-        if (number.isNotBlank()) {
+        if (activeCall == null ||
+            rawState in listOf(
+                Call.STATE_RINGING,
+                Call.STATE_DIALING,
+                Call.STATE_CONNECTING,
+                Call.STATE_SELECT_PHONE_ACCOUNT,
+                Call.STATE_ACTIVE
+            )
+        ) {
+            activeCall = call
+        }
+
+        if (trackedCalls.size == 1) {
+            manualVolumeAdjustedInCall = false
+            lastAppliedSimRoute = null
             scope.launch {
-                try {
-                    val contact = ContactsRepository(ctx).lookupDeviceContactByNumber(number)
-                    if (contact != null && activeCall === call) {
-                        val cur = _callSession.value
-                        if (cur != null && cur.callId == callId) {
-                            val updatedCur = cur.copy(remoteDisplayName = contact.name)
-                            _callSession.value = updatedCur
-                            val isIncomingRinging = updatedCur.direction == CallDirection.INCOMING &&
-                                (updatedCur.state == CallState.INCOMING || updatedCur.state == CallState.EARLY)
-                            val shouldUpdateNotif = if (isIncomingRinging) {
-                                IncomingCallPresentationHelper.shouldPresentIncomingOverLockScreen(AppState.isForeground, ctx)
-                            } else {
-                                CallPresentationPolicy.shouldKeepOngoingCallNotification(updatedCur)
-                            }
-                            if (shouldUpdateNotif) {
-                                showCallNotificationStatic(ctx, contact.name, callId)
-                            }
-                        }
+                runCatching {
+                    val repo = AccountRepository(ctx)
+                    audioLabSettings = repo.audioLabSettings.first()
+                    simEcEnabled = repo.globalEcEnabled.first()
+                    simNsEnabled = repo.globalNsEnabled.first()
+                    simAgcEnabled = repo.globalAgcEnabled.first()
+                    if (hasActiveCall() && _callSession.value?.state == CallState.CONFIRMED) {
+                        applyAudioLabToSimCall(ctx, lastAppliedSimRoute ?: resolveSimOutputRoute(null, ctx), forceVolume = false)
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Contact lookup failed for SIM call: ${e.message}")
                 }
             }
         }
 
         val callback = object : Call.Callback() {
             override fun onStateChanged(call: Call, state: Int) {
-                if (activeCall !== call) return
                 handleStateUpdate(ctx, call, state)
             }
 
             override fun onDetailsChanged(call: Call, details: Call.Details?) {
-                if (activeCall !== call || details == null) return
-                val cur = _callSession.value ?: return
-                val newNum = details.handle?.schemeSpecificPart?.takeIf { it.isNotBlank() }?.let { android.net.Uri.decode(it) } ?: cur.remoteUri
+                if (details == null) return
+                val newNum = details.handle?.schemeSpecificPart?.takeIf { it.isNotBlank() }?.let { android.net.Uri.decode(it) }
+                    ?: callMetaMap[call]?.initialNumber
+                    ?: ""
                 if (UssdHelper.isUssdCode(newNum)) {
                     Log.d(TAG, "Ignoring transient USSD Telecom call updated in details: $newNum")
-                    activeCallback?.let { cb ->
-                        try {
-                            call.unregisterCallback(cb)
-                        } catch (_: Throwable) {}
-                    }
-                    activeCallback = null
-                    forceClear()
+                    unregisterAndDropCall(call)
+                    if (trackedCalls.isEmpty()) forceClear() else rebuildMultiCallState(ctx)
                     return
                 }
-                val newName = details.callerDisplayName?.takeIf { it.isNotBlank() } ?: cur.remoteDisplayName
-                val newLine = SimPhoneAccountHelper.resolveLabelForHandle(ctx, details.accountHandle)
-                val isHd = com.ipdial.service.CallAudioQualityHelper.isTelecomHdAudio(details)
-                if (isHd) wasHdAudio = true
-                val updated = cur.copy(
-                    remoteUri = newNum,
-                    remoteDisplayName = newName,
-                    lineLabel = newLine,
-                    isHdAudio = isHd
-                )
-                _callSession.value = updated
-                if ((newName != cur.remoteDisplayName || newLine != cur.lineLabel) &&
-                    CallPresentationPolicy.shouldKeepOngoingCallNotification(updated)
-                ) {
+                val isCallHd = com.ipdial.service.CallAudioQualityHelper.isTelecomHdAudio(details)
+                callMetaMap[call]?.let { m ->
+                    if (isCallHd) {
+                        m.wasHdAudio = true
+                        m.negotiatedCodec = "HD Voice (VoLTE)"
+                    }
+                    if (newNum.isNotBlank()) m.initialNumber = newNum
+                    val lbl = SimPhoneAccountHelper.resolveLabelForHandle(ctx, details.accountHandle)
+                    if (lbl.isNotBlank() && lbl != "SIM") m.initialLineLabel = lbl
+                }
+                val updated = rebuildMultiCallState(ctx)
+                if (updated != null && CallPresentationPolicy.shouldKeepOngoingCallNotification(updated)) {
                     val isIncomingRinging = updated.direction == CallDirection.INCOMING &&
                         (updated.state == CallState.INCOMING || updated.state == CallState.EARLY)
                     if (!isIncomingRinging) {
@@ -354,34 +385,137 @@ object SimCallManager {
                     }
                 }
             }
+
+            override fun onChildrenChanged(call: Call, children: MutableList<Call>?) {
+                children?.forEach { child ->
+                    val childNum = extractNumber(child)
+                    if (childNum.isNotBlank() && !childResolvedNames.containsKey(childNum)) {
+                        lookupContactForNumber(ctx, childNum)
+                    }
+                }
+                rebuildMultiCallState(ctx)
+            }
+
+            override fun onConferenceableCallsChanged(call: Call, conferenceableCalls: MutableList<Call>?) {
+                rebuildMultiCallState(ctx)
+            }
         }
-        activeCallback = callback
+        trackedCallbacks[call] = callback
         call.registerCallback(callback)
+
+        if (number.isNotBlank()) {
+            lookupContactForCall(ctx, call, number)
+        }
+
+        val session = rebuildMultiCallState(ctx)
+        if (session != null && trackedCalls.size == 1) {
+            CallPresentationTracker.onCallStarted(
+                session = session,
+                isMainActivityForeground = AppState.isMainActivityForeground
+            )
+        }
 
         handleStateUpdate(ctx, call, rawState)
     }
 
-    fun onCallRemoved(service: InCallService, call: Call) {
-        if (activeCall !== call) return
-        val ctx = service.applicationContext
-        val previousSession = _callSession.value
-        activeCallback?.let { cb ->
+    private fun lookupContactForCall(ctx: Context, call: Call, number: String) {
+        scope.launch {
             try {
-                call.unregisterCallback(cb)
+                val contact = ContactsRepository(ctx).lookupDeviceContactByNumber(number)
+                if (contact != null) {
+                    callMetaMap[call]?.resolvedContactName = contact.name
+                    childResolvedNames[number] = contact.name
+                    val updated = rebuildMultiCallState(ctx)
+                    if (updated != null && activeCall === call) {
+                        val isIncomingRinging = updated.direction == CallDirection.INCOMING &&
+                            (updated.state == CallState.INCOMING || updated.state == CallState.EARLY)
+                        val shouldUpdateNotif = if (isIncomingRinging) {
+                            IncomingCallPresentationHelper.shouldPresentIncomingOverLockScreen(AppState.isForeground, ctx)
+                        } else {
+                            CallPresentationPolicy.shouldKeepOngoingCallNotification(updated)
+                        }
+                        if (shouldUpdateNotif) {
+                            showCallNotificationStatic(ctx, updated.remoteDisplayName, updated.callId)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Contact lookup failed for SIM call: ${e.message}")
+            }
+        }
+    }
+
+    private fun lookupContactForNumber(ctx: Context, number: String) {
+        scope.launch {
+            try {
+                val contact = ContactsRepository(ctx).lookupDeviceContactByNumber(number)
+                if (contact != null) {
+                    childResolvedNames[number] = contact.name
+                    rebuildMultiCallState(ctx)
+                }
             } catch (_: Throwable) {}
         }
-        activeCallback = null
-        activeCall = null
-        ringtonePlayer?.stopRingtone()
-        wakeLockManager?.releaseWakeLock()
-        cancelIncomingNotification(ctx)
+    }
 
-        previousSession?.let { session ->
-            persistCallLogIfNeeded(ctx, session, call)
+    private fun unregisterAndDropCall(call: Call) {
+        trackedCallbacks.remove(call)?.let { cb ->
+            try { call.unregisterCallback(cb) } catch (_: Throwable) {}
         }
-        activeCallStartTime = 0L
+        trackedCalls.remove(call)
+    }
 
-        val remainingCall = service.calls?.firstOrNull { candidate ->
+    fun onCallRemoved(service: InCallService, call: Call) {
+        val ctx = service.applicationContext
+        val wasTracked = trackedCalls.any { it === call }
+        val meta = callMetaMap.remove(call)
+        unregisterAndDropCall(call)
+
+        if (activeCall === call) {
+            activeCall = null
+        }
+
+        if (meta != null && call.parent == null && !isTelecomConferenceCall(call)) {
+            val number = extractNumber(call).ifBlank { meta.initialNumber }
+            val display = meta.resolvedContactName
+                ?: call.details?.callerDisplayName?.takeIf { it.isNotBlank() }
+                ?: number
+            val tempSession = CallSession(
+                callId = meta.callId,
+                accountId = call.details?.accountHandle?.id ?: "sim",
+                remoteUri = number,
+                remoteDisplayName = display,
+                direction = meta.initialDirection,
+                state = CallState.DISCONNECTED,
+                callLogId = meta.callLogId,
+                startedAtMs = meta.startedAtMs,
+                transport = CallTransport.SIM,
+                lineLabel = meta.initialLineLabel,
+                isHdAudio = meta.wasHdAudio
+            )
+            persistCallLogIfNeeded(ctx, tempSession, call, meta)
+        } else if (!wasTracked) {
+            return
+        }
+
+        val liveRemaining = trackedCalls.filter { candidate ->
+            val st = getTelecomState(candidate)
+            st != Call.STATE_DISCONNECTED && st != Call.STATE_DISCONNECTING
+        }
+
+        if (liveRemaining.isNotEmpty()) {
+            if (activeCall == null || trackedCalls.none { it === activeCall }) {
+                activeCall = liveRemaining.firstOrNull { getTelecomState(it) == Call.STATE_ACTIVE }
+                    ?: liveRemaining.first()
+            }
+            val updated = rebuildMultiCallState(ctx)
+            if (updated != null && CallPresentationPolicy.shouldKeepOngoingCallNotification(updated)) {
+                showCallNotificationStatic(ctx, updated.remoteDisplayName, updated.callId)
+            }
+            return
+        }
+
+        // Also scan service.calls for any surviving carrier call we weren't tracking yet.
+        val externalRemaining = service.calls?.firstOrNull { candidate ->
             candidate !== call &&
                 candidate.details?.accountHandle?.componentName?.packageName != ctx.packageName &&
                 getTelecomState(candidate).let { st ->
@@ -389,12 +523,18 @@ object SimCallManager {
                 } &&
                 !UssdHelper.isUssdCode(extractNumber(candidate))
         }
-        if (remainingCall != null) {
-            onCallAdded(service, remainingCall)
+        if (externalRemaining != null) {
+            onCallAdded(service, externalRemaining)
             return
         }
 
+        val previousSession = _callSession.value
+        ringtonePlayer?.stopRingtone()
+        wakeLockManager?.releaseWakeLock()
+        cancelIncomingNotification(ctx)
+        activeCallStartTime = 0L
         _pendingAccountSelection.value = null
+        _multiCallState.value = MultiCallState()
         _callSession.value = null
         _audioDeviceMode.value = AudioDeviceMode.EARPIECE
         CallPresentationTracker.onCallEndedCleanup(
@@ -405,7 +545,7 @@ object SimCallManager {
     fun onBringToForeground(service: InCallService, showDialpad: Boolean) {
         onServiceBound(service)
         val ctx = service.applicationContext
-        val liveCall = activeCall ?: service.calls?.firstOrNull { candidate ->
+        val liveCall = activeCall ?: trackedCalls.firstOrNull() ?: service.calls?.firstOrNull { candidate ->
             candidate.details?.accountHandle?.componentName?.packageName != ctx.packageName &&
                 getTelecomState(candidate).let { st ->
                     st != Call.STATE_DISCONNECTED && st != Call.STATE_DISCONNECTING
@@ -458,23 +598,415 @@ object SimCallManager {
                 isSpeaker = mode == AudioDeviceMode.SPEAKER
             )
             _callSession.value = updated
-            appContext?.let { ctx -> updateWakeLocks(ctx, updated, mode) }
+            _multiCallState.value = _multiCallState.value.copy(
+                participants = _multiCallState.value.participants.map { p ->
+                    p.copy(isMuted = audioState.isMuted)
+                }
+            )
+            appContext?.let { ctx ->
+                updateWakeLocks(ctx, updated, mode)
+                val newRoute = resolveSimOutputRoute(audioState, ctx)
+                val routeChanged = newRoute != lastAppliedSimRoute
+                lastAppliedSimRoute = newRoute
+                if (routeChanged) {
+                    manualVolumeAdjustedInCall = false
+                }
+                if (updated.state == CallState.CONFIRMED && routeChanged) {
+                    applyAudioLabToSimCall(ctx, newRoute, forceVolume = false)
+                }
+            }
         }
     }
 
-    private fun handleStateUpdate(ctx: Context, call: Call, telecomState: Int) {
-        val current = _callSession.value ?: return
-        val mappedState = mapTelecomState(telecomState, current.direction)
-        val isHold = telecomState == Call.STATE_HOLDING
-        val isHd = com.ipdial.service.CallAudioQualityHelper.isTelecomHdAudio(call.details)
-        if (isHd) wasHdAudio = true
+    // ── Multi-call & Telecom Conference Operations ───────────────────
 
-        val updated = current.copy(
-            state = mappedState,
-            isOnHold = isHold,
+    fun addSimCall(ctx: Context, rawNumber: String): Boolean {
+        val cleanNum = SimPhoneAccountHelper.cleanTelNumber(rawNumber)
+        if (cleanNum.isBlank()) return false
+
+        // Put currently active non-holding call on hold before initiating the 2nd leg.
+        trackedCalls.filter { getTelecomState(it) == Call.STATE_ACTIVE }.forEach { liveCall ->
+            try {
+                liveCall.hold()
+            } catch (t: Throwable) {
+                Log.w(TAG, "addSimCall hold active call failed: ${t.message}")
+            }
+        }
+
+        val sims = try {
+            SimPhoneAccountHelper.getAvailableSimLines(ctx)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val currentHandle = activeCall?.details?.accountHandle
+            ?: trackedCalls.firstOrNull()?.details?.accountHandle
+        val matchedSim = sims.firstOrNull { it.handle == currentHandle } ?: sims.firstOrNull()
+        if (matchedSim != null) {
+            return SimPhoneAccountHelper.placeSimCall(ctx, cleanNum, matchedSim)
+        }
+
+        // Fallback via TelecomManager even if ReadPhoneState list was empty
+        val tm = ctx.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager ?: return false
+        return try {
+            val uri = android.net.Uri.fromParts("tel", cleanNum, null)
+            val extras = android.os.Bundle().apply {
+                if (currentHandle != null) putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, currentHandle)
+            }
+            @Suppress("MissingPermission")
+            tm.placeCall(uri, extras)
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "addSimCall fallback placeCall failed: ${t.message}", t)
+            false
+        }
+    }
+
+    fun mergeConference() {
+        val ctx = appContext
+        val live = trackedCalls.filter {
+            getTelecomState(it).let { st -> st != Call.STATE_DISCONNECTED && st != Call.STATE_DISCONNECTING }
+        }
+        if (live.isEmpty()) return
+
+        // 1. Prefer Telecom call.conference(other) if conferenceableCalls is populated
+        val holder = live.firstOrNull { it.conferenceableCalls.isNotEmpty() }
+        if (holder != null) {
+            val partner = holder.conferenceableCalls.firstOrNull()
+            if (partner != null) {
+                try {
+                    holder.conference(partner)
+                    if (ctx != null) rebuildMultiCallState(ctx)
+                    return
+                } catch (t: Throwable) {
+                    Log.w(TAG, "call.conference(partner) failed: ${t.message}")
+                }
+            }
+        }
+
+        // 2. Telecom conference merge capability (CDMA/GSM IMS conference call)
+        val mergeable = live.firstOrNull {
+            it.details?.can(Call.Details.CAPABILITY_MERGE_CONFERENCE) == true
+        }
+        if (mergeable != null) {
+            try {
+                mergeable.mergeConference()
+                if (ctx != null) rebuildMultiCallState(ctx)
+                return
+            } catch (t: Throwable) {
+                Log.w(TAG, "mergeConference() failed: ${t.message}")
+            }
+        }
+
+        // 3. Direct pair fallback
+        val first = activeCall ?: live.firstOrNull() ?: return
+        val second = live.firstOrNull { it !== first } ?: return
+        try {
+            first.conference(second)
+            if (ctx != null) rebuildMultiCallState(ctx)
+        } catch (t: Throwable) {
+            Log.w(TAG, "fallback first.conference(second) failed: ${t.message}")
+        }
+    }
+
+    fun swapCalls() {
+        val ctx = appContext
+        val live = trackedCalls.filter {
+            getTelecomState(it).let { st -> st != Call.STATE_DISCONNECTED && st != Call.STATE_DISCONNECTING }
+        }
+        if (live.isEmpty()) return
+
+        val swappable = live.firstOrNull {
+            it.details?.can(Call.Details.CAPABILITY_SWAP_CONFERENCE) == true
+        }
+        if (swappable != null) {
+            try {
+                swappable.swapConference()
+                if (ctx != null) rebuildMultiCallState(ctx)
+                return
+            } catch (t: Throwable) {
+                Log.w(TAG, "swapConference() failed: ${t.message}")
+            }
+        }
+
+        val current = activeCall ?: live.firstOrNull()
+        val other = live.firstOrNull { it !== current && getTelecomState(it) == Call.STATE_HOLDING }
+            ?: live.firstOrNull { it !== current }
+            ?: return
+        try {
+            if (current != null && getTelecomState(current) == Call.STATE_ACTIVE) {
+                current.hold()
+            }
+            if (getTelecomState(other) == Call.STATE_HOLDING) {
+                other.unhold()
+            }
+            activeCall = other
+            if (ctx != null) rebuildMultiCallState(ctx)
+        } catch (t: Throwable) {
+            Log.w(TAG, "swapCalls failed: ${t.message}")
+        }
+    }
+
+    fun focusParticipant(participantId: String) {
+        val ctx = appContext
+        val target = findCallByParticipantId(participantId) ?: return
+        if (target.parent != null) {
+            // Focus a child of a conference -> separate if supported
+            separateParticipant(participantId)
+            return
+        }
+        try {
+            trackedCalls.filter { it !== target && getTelecomState(it) == Call.STATE_ACTIVE }.forEach { other ->
+                try { other.hold() } catch (_: Throwable) {}
+            }
+            if (getTelecomState(target) == Call.STATE_HOLDING) {
+                target.unhold()
+            }
+            activeCall = target
+            if (ctx != null) rebuildMultiCallState(ctx)
+        } catch (t: Throwable) {
+            Log.w(TAG, "focusParticipant failed: ${t.message}")
+        }
+    }
+
+    fun separateParticipant(participantId: String) {
+        val ctx = appContext
+        val target = findCallByParticipantId(participantId) ?: return
+        try {
+            if (target.details?.can(Call.Details.CAPABILITY_SEPARATE_FROM_CONFERENCE) == true) {
+                target.splitFromConference()
+                activeCall = target
+                if (ctx != null) rebuildMultiCallState(ctx)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "separateParticipant failed: ${t.message}")
+        }
+    }
+
+    fun disconnectParticipant(participantId: String) {
+        val ctx = appContext
+        val target = findCallByParticipantId(participantId) ?: return
+        try {
+            if (getTelecomState(target) == Call.STATE_RINGING) {
+                target.reject(false, null)
+            } else {
+                target.disconnect()
+            }
+            if (ctx != null) rebuildMultiCallState(ctx)
+        } catch (t: Throwable) {
+            Log.w(TAG, "disconnectParticipant failed: ${t.message}")
+        }
+    }
+
+    private fun findCallByParticipantId(id: String): Call? {
+        for (c in trackedCalls) {
+            if (participantKey(c) == id) return c
+            for (child in c.children) {
+                if (participantKey(child) == id) return child
+            }
+        }
+        return null
+    }
+
+    private fun participantKey(call: Call): String = "sim_${System.identityHashCode(call)}"
+
+    private fun isTelecomConferenceCall(call: Call): Boolean {
+        val hasChild = call.children.isNotEmpty()
+        val hasConfProp = call.details?.hasProperty(Call.Details.PROPERTY_CONFERENCE) == true
+        return hasChild || hasConfProp
+    }
+
+    private fun resolveCallDisplayName(ctx: Context, call: Call): String {
+        val number = extractNumber(call)
+        val metaName = callMetaMap[call]?.resolvedContactName?.takeIf { it.isNotBlank() }
+        val cachedName = childResolvedNames[number]?.takeIf { it.isNotBlank() }
+        val telecomName = call.details?.callerDisplayName?.takeIf { it.isNotBlank() }
+        return metaName ?: cachedName ?: telecomName ?: number.ifBlank { "Caller" }
+    }
+
+    private fun rebuildMultiCallState(ctx: Context): CallSession? {
+        val liveTopLevel = trackedCalls.filter { call ->
+            val st = getTelecomState(call)
+            st != Call.STATE_DISCONNECTED && st != Call.STATE_DISCONNECTING
+        }
+        if (liveTopLevel.isEmpty()) {
+            _multiCallState.value = MultiCallState()
+            return _callSession.value
+        }
+
+        val confParent = liveTopLevel.firstOrNull { isTelecomConferenceCall(it) }
+        val confChildren = confParent?.children?.filter { child ->
+            val st = getTelecomState(child)
+            st != Call.STATE_DISCONNECTED && st != Call.STATE_DISCONNECTING
+        }.orEmpty()
+
+        val childSet = confChildren.toHashSet()
+        val nonChildTopLevel = liveTopLevel.filter { call ->
+            call !in childSet
+        }
+
+        val focused = activeCall?.takeIf { it in liveTopLevel }
+            ?: confParent
+            ?: liveTopLevel.firstOrNull { getTelecomState(it) == Call.STATE_ACTIVE }
+            ?: liveTopLevel.firstOrNull { getTelecomState(it) == Call.STATE_RINGING }
+            ?: liveTopLevel.first()
+        activeCall = focused
+
+        val isMuted = _callSession.value?.isMuted ?: false
+        val participants = mutableListOf<ConferenceParticipant>()
+
+        if (confParent != null && confChildren.isNotEmpty()) {
+            confChildren.forEachIndexed { idx, child ->
+                val st = getTelecomState(child)
+                val num = extractNumber(child)
+                val name = resolveCallDisplayName(ctx, child)
+                participants += ConferenceParticipant(
+                    id = participantKey(child),
+                    callId = System.identityHashCode(child),
+                    displayName = name,
+                    number = num,
+                    state = mapTelecomState(st, CallDirection.OUTGOING),
+                    isOnHold = st == Call.STATE_HOLDING,
+                    isMuted = isMuted,
+                    isPrimary = idx == 0,
+                    isConferenceChild = true,
+                    canDisconnect = true,
+                    canSeparate = child.details?.can(Call.Details.CAPABILITY_SEPARATE_FROM_CONFERENCE) == true
+                )
+            }
+            nonChildTopLevel.filter { it !== confParent }.forEach { extra ->
+                val st = getTelecomState(extra)
+                val num = extractNumber(extra)
+                participants += ConferenceParticipant(
+                    id = participantKey(extra),
+                    callId = callMetaMap[extra]?.callId ?: System.identityHashCode(extra),
+                    displayName = resolveCallDisplayName(ctx, extra),
+                    number = num,
+                    state = mapTelecomState(st, resolveDirection(extra, st)),
+                    isOnHold = st == Call.STATE_HOLDING,
+                    isMuted = isMuted,
+                    isPrimary = extra === focused,
+                    isConferenceChild = false,
+                    canDisconnect = true,
+                    canSeparate = false
+                )
+            }
+        } else {
+            nonChildTopLevel.forEach { call ->
+                val st = getTelecomState(call)
+                val num = extractNumber(call)
+                val isConfFallback = call === confParent
+                participants += ConferenceParticipant(
+                    id = participantKey(call),
+                    callId = callMetaMap[call]?.callId ?: System.identityHashCode(call),
+                    displayName = if (isConfFallback) "Conference Call" else resolveCallDisplayName(ctx, call),
+                    number = num,
+                    state = mapTelecomState(st, resolveDirection(call, st)),
+                    isOnHold = st == Call.STATE_HOLDING,
+                    isMuted = isMuted,
+                    isPrimary = call === focused,
+                    isConferenceChild = isConfFallback,
+                    canDisconnect = true,
+                    canSeparate = false
+                )
+            }
+        }
+
+        val deduped = participants.distinctBy { it.id }
+        val inConference = confParent != null && (confChildren.size >= 2 || deduped.size >= 2 || confParent.details?.hasProperty(Call.Details.PROPERTY_CONFERENCE) == true)
+
+        val canMergeByTelecom = liveTopLevel.any {
+            it.conferenceableCalls.isNotEmpty() || (it.details?.can(Call.Details.CAPABILITY_MERGE_CONFERENCE) == true)
+        }
+        val canMerge = canMergeByTelecom || CallConferencePolicy.canMergeCalls(deduped, inConference)
+
+        val canSwapByTelecom = liveTopLevel.any {
+            it.details?.can(Call.Details.CAPABILITY_SWAP_CONFERENCE) == true
+        }
+        val canSwap = canSwapByTelecom || (!inConference && deduped.count { it.state == CallState.CONFIRMED } >= 2)
+
+        _multiCallState.value = MultiCallState(
+            participants = deduped,
+            isConference = inConference,
+            canAddCall = deduped.any { it.state == CallState.CONFIRMED } && deduped.size < 5,
+            canMergeConference = canMerge,
+            canSwapCalls = canSwap
+        )
+
+        val focusedMeta = callMetaMap[focused]
+        val focusedState = getTelecomState(focused)
+        val focusedDirection = focusedMeta?.initialDirection ?: resolveDirection(focused, focusedState)
+        val focusedMappedState = mapTelecomState(focusedState, focusedDirection)
+        val isHd = com.ipdial.service.CallAudioQualityHelper.isTelecomHdAudio(focused.details) ||
+            (focusedMeta?.wasHdAudio == true)
+        val lineLabel = focusedMeta?.initialLineLabel
+            ?.takeIf { it.isNotBlank() }
+            ?: SimPhoneAccountHelper.resolveLabelForHandle(ctx, focused.details?.accountHandle)
+
+        val displayTitle = if (inConference) {
+            "Conference (${deduped.size.coerceAtLeast(2)})"
+        } else {
+            resolveCallDisplayName(ctx, focused)
+        }
+        val displayUri = if (inConference) {
+            deduped.joinToString(", ") { it.displayName }
+        } else {
+            extractNumber(focused).ifBlank { focusedMeta?.initialNumber.orEmpty() }
+        }
+
+        val earliestStart = callMetaMap.values.minOfOrNull { it.startedAtMs }
+            ?: focusedMeta?.startedAtMs
+            ?: System.currentTimeMillis()
+
+        val builtSession = CallSession(
+            callId = focusedMeta?.callId ?: System.identityHashCode(focused),
+            accountId = focused.details?.accountHandle?.id ?: "sim",
+            remoteUri = displayUri,
+            remoteDisplayName = displayTitle,
+            direction = focusedDirection,
+            state = focusedMappedState,
+            isOnHold = focusedState == Call.STATE_HOLDING,
+            isMuted = isMuted,
+            isSpeaker = _audioDeviceMode.value == AudioDeviceMode.SPEAKER,
+            negotiatedCodec = if (isHd) "HD Voice (VoLTE)" else focusedMeta?.negotiatedCodec,
+            callLogId = focusedMeta?.callLogId ?: UUID.randomUUID().toString(),
+            startedAtMs = earliestStart,
+            transport = CallTransport.SIM,
+            lineLabel = lineLabel,
             isHdAudio = isHd
         )
-        _callSession.value = updated
+        _callSession.value = builtSession
+        return builtSession
+    }
+
+    private fun handleStateUpdate(ctx: Context, call: Call, telecomState: Int) {
+        val meta = callMetaMap[call]
+        val direction = meta?.initialDirection ?: resolveDirection(call, telecomState)
+        val isHd = com.ipdial.service.CallAudioQualityHelper.isTelecomHdAudio(call.details)
+        if (meta != null && isHd) {
+            meta.wasHdAudio = true
+            meta.negotiatedCodec = "HD Voice (VoLTE)"
+        }
+
+        when (telecomState) {
+            Call.STATE_ACTIVE -> {
+                if (meta != null) {
+                    meta.wasConfirmed = true
+                    if (meta.confirmedAtMs == 0L) meta.confirmedAtMs = System.currentTimeMillis()
+                }
+                if (activeCallStartTime == 0L) {
+                    activeCallStartTime = System.currentTimeMillis()
+                }
+            }
+            Call.STATE_RINGING,
+            Call.STATE_DIALING,
+            Call.STATE_CONNECTING -> {
+                if (call !== activeCall && telecomState != Call.STATE_HOLDING) {
+                    activeCall = call
+                }
+            }
+        }
+
+        val updated = rebuildMultiCallState(ctx) ?: return
 
         when (telecomState) {
             Call.STATE_RINGING -> {
@@ -492,7 +1024,7 @@ object SimCallManager {
             }
             Call.STATE_NEW,
             Call.STATE_PULLING_CALL -> {
-                if (updated.direction == CallDirection.OUTGOING) {
+                if (direction == CallDirection.OUTGOING) {
                     ringtonePlayer?.stopRingtone()
                     presentOutgoingOrActiveCall(ctx, updated)
                 }
@@ -506,17 +1038,11 @@ object SimCallManager {
             Call.STATE_ACTIVE -> {
                 _pendingAccountSelection.value = null
                 ringtonePlayer?.stopRingtone()
-                wasConfirmed = true
-                if (confirmedAtMs == 0L) {
-                    confirmedAtMs = System.currentTimeMillis()
-                    activeCallStartTime = confirmedAtMs
-                }
-                if (vibratedForCallId != updated.callId) {
-                    vibratedForCallId = updated.callId
+                if (meta != null && !meta.vibrated) {
+                    meta.vibrated = true
                     triggerConnectVibrationIfEnabled(ctx)
                 }
-                // Keep persistent CallStyle ongoing notification alive across foreground/background/screen lock
-                // so SystemUI ongoing call chip and lockscreen always stay owned by DualCalling.
+                applyAudioLabToSimCall(ctx, lastAppliedSimRoute ?: resolveSimOutputRoute(null, ctx), forceVolume = false)
                 presentOutgoingOrActiveCall(ctx, updated)
             }
             Call.STATE_HOLDING -> {
@@ -525,21 +1051,56 @@ object SimCallManager {
             }
             Call.STATE_DISCONNECTED,
             Call.STATE_DISCONNECTING -> {
-                _pendingAccountSelection.value = null
-                ringtonePlayer?.stopRingtone()
-                wakeLockManager?.releaseWakeLock()
-                cancelIncomingNotification(ctx)
-                CallPresentationTracker.onCallEndedCleanup(CallPresentationTracker.callKeyFor(updated))
-                persistCallLogIfNeeded(ctx, updated, call)
-                activeCallStartTime = 0L
-                val disconnectedCallId = updated.callId
-                scope.launch {
-                    delay(220)
-                    if (_callSession.value?.callId == disconnectedCallId) {
-                        _callSession.value = null
-                        activeCall = null
+                if (meta != null && call.parent == null && !isTelecomConferenceCall(call)) {
+                    val number = extractNumber(call).ifBlank { meta.initialNumber }
+                    val display = meta.resolvedContactName
+                        ?: call.details?.callerDisplayName?.takeIf { it.isNotBlank() }
+                        ?: number
+                    val logSession = updated.copy(
+                        callId = meta.callId,
+                        remoteUri = number,
+                        remoteDisplayName = display,
+                        direction = meta.initialDirection,
+                        callLogId = meta.callLogId,
+                        startedAtMs = meta.startedAtMs,
+                        lineLabel = meta.initialLineLabel,
+                        isHdAudio = meta.wasHdAudio
+                    )
+                    persistCallLogIfNeeded(ctx, logSession, call, meta)
+                }
+                unregisterAndDropCall(call)
+                callMetaMap.remove(call)
+
+                val remaining = trackedCalls.filter {
+                    getTelecomState(it).let { st -> st != Call.STATE_DISCONNECTED && st != Call.STATE_DISCONNECTING }
+                }
+                if (remaining.isNotEmpty()) {
+                    if (activeCall === call || activeCall == null) {
+                        activeCall = remaining.firstOrNull { getTelecomState(it) == Call.STATE_ACTIVE }
+                            ?: remaining.first()
+                    }
+                    rebuildMultiCallState(ctx)?.let { nextSession ->
+                        showCallNotificationStatic(ctx, nextSession.remoteDisplayName, nextSession.callId)
+                        updateWakeLocks(ctx, nextSession, _audioDeviceMode.value)
+                    }
+                } else {
+                    _pendingAccountSelection.value = null
+                    ringtonePlayer?.stopRingtone()
+                    wakeLockManager?.releaseWakeLock()
+                    cancelIncomingNotification(ctx)
+                    CallPresentationTracker.onCallEndedCleanup(CallPresentationTracker.callKeyFor(updated))
+                    activeCallStartTime = 0L
+                    _multiCallState.value = MultiCallState()
+                    val disconnectedCallId = updated.callId
+                    scope.launch {
+                        delay(220)
+                        if (trackedCalls.isEmpty() && _callSession.value?.callId == disconnectedCallId) {
+                            _callSession.value = null
+                            activeCall = null
+                        }
                     }
                 }
+                return
             }
         }
         updateWakeLocks(ctx, updated, _audioDeviceMode.value)
@@ -677,17 +1238,17 @@ object SimCallManager {
             )
     }
 
-    private fun persistCallLogIfNeeded(ctx: Context, session: CallSession, call: Call) {
+    private fun persistCallLogIfNeeded(ctx: Context, session: CallSession, call: Call, meta: SimCallMeta) {
         if (UssdHelper.isUssdCode(session.remoteUri)) return
-        if (loggedCallLogId == session.callLogId) return
-        loggedCallLogId = session.callLogId
+        if (meta.loggedCallLogId == session.callLogId) return
+        meta.loggedCallLogId = session.callLogId
 
-        val durationSec = if (confirmedAtMs > 0L) {
-            ((System.currentTimeMillis() - confirmedAtMs) / 1000L).coerceAtLeast(0L)
+        val durationSec = if (meta.confirmedAtMs > 0L) {
+            ((System.currentTimeMillis() - meta.confirmedAtMs) / 1000L).coerceAtLeast(0L)
         } else {
             0L
         }
-        val missed = !wasConfirmed && session.direction == CallDirection.INCOMING
+        val missed = !meta.wasConfirmed && session.direction == CallDirection.INCOMING
         val cause = call.details?.disconnectCause
         val entry = CallLogEntry(
             id = session.callLogId,
@@ -702,7 +1263,7 @@ object SimCallManager {
             disconnectReason = cause?.reason?.toString(),
             transport = CallTransport.SIM,
             lineLabel = session.lineLabel.ifBlank { "SIM" },
-            isHdAudio = wasHdAudio || session.isHdAudio
+            isHdAudio = meta.wasHdAudio || session.isHdAudio
         )
 
         scope.launch {
@@ -720,7 +1281,8 @@ object SimCallManager {
     fun answerCall() {
         ringtonePlayer?.stopRingtone()
         try {
-            activeCall?.answer(VideoProfile.STATE_AUDIO_ONLY)
+            val target = trackedCalls.firstOrNull { getTelecomState(it) == Call.STATE_RINGING } ?: activeCall
+            target?.answer(VideoProfile.STATE_AUDIO_ONLY)
         } catch (e: Exception) {
             Log.e(TAG, "answerCall failed: ${e.message}")
         }
@@ -728,17 +1290,22 @@ object SimCallManager {
 
     fun hangup() {
         ringtonePlayer?.stopRingtone()
-        val call = activeCall
-        if (call == null) {
+        val live = trackedCalls.filter {
+            getTelecomState(it).let { st -> st != Call.STATE_DISCONNECTED && st != Call.STATE_DISCONNECTING }
+        }
+        if (live.isEmpty() && activeCall == null) {
             cancelPendingOutgoingPreview()
             return
         }
-        val state = getTelecomState(call)
+        // If user hits main Hangup inside an active conference, disconnect the conference.
+        val confCall = live.firstOrNull { isTelecomConferenceCall(it) }
+        val target = confCall ?: activeCall ?: live.firstOrNull() ?: return
+        val state = getTelecomState(target)
         try {
             if (state == Call.STATE_RINGING) {
-                call.reject(false, null)
+                target.reject(false, null)
             } else {
-                call.disconnect()
+                target.disconnect()
             }
         } catch (e: Exception) {
             Log.e(TAG, "hangup failed: ${e.message}")
@@ -752,6 +1319,10 @@ object SimCallManager {
         appContext?.let { cancelIncomingNotification(it) }
         CallPresentationTracker.onCallEndedCleanup()
         activeCallStartTime = 0L
+        trackedCalls.toList().forEach { unregisterAndDropCall(it) }
+        callMetaMap.clear()
+        childResolvedNames.clear()
+        _multiCallState.value = MultiCallState()
         _callSession.value = null
         activeCall = null
     }
@@ -762,13 +1333,16 @@ object SimCallManager {
             @Suppress("DEPRECATION")
             inCallService?.setMuted(nextMuted)
             _callSession.value = _callSession.value?.copy(isMuted = nextMuted)
+            _multiCallState.value = _multiCallState.value.copy(
+                participants = _multiCallState.value.participants.map { it.copy(isMuted = nextMuted) }
+            )
         } catch (e: Exception) {
             Log.e(TAG, "toggleMute failed: ${e.message}")
         }
     }
 
     fun toggleHold() {
-        val call = activeCall ?: return
+        val call = activeCall ?: trackedCalls.firstOrNull() ?: return
         val state = getTelecomState(call)
         try {
             if (state == Call.STATE_HOLDING) {
@@ -810,14 +1384,103 @@ object SimCallManager {
             _audioDeviceMode.value = mode
             val updated = _callSession.value?.copy(isSpeaker = mode == AudioDeviceMode.SPEAKER)
             _callSession.value = updated
-            appContext?.let { ctx -> updateWakeLocks(ctx, updated, mode) }
+            appContext?.let { ctx ->
+                updateWakeLocks(ctx, updated, mode)
+                val targetAudioLabRoute = when (mode) {
+                    AudioDeviceMode.BLUETOOTH -> AudioOutputRoute.BLUETOOTH
+                    AudioDeviceMode.SPEAKER -> AudioOutputRoute.SPEAKER
+                    AudioDeviceMode.EARPIECE -> resolveSimOutputRoute(null, ctx)
+                }
+                lastAppliedSimRoute = targetAudioLabRoute
+                manualVolumeAdjustedInCall = false
+                if (updated?.state == CallState.CONFIRMED) {
+                    applyAudioLabToSimCall(ctx, targetAudioLabRoute, forceVolume = false)
+                }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "setTelecomAudioRoute($route) failed: ${e.message}")
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun resolveSimOutputRoute(audioState: CallAudioState?, ctx: Context): AudioOutputRoute {
+        val routeFlags = audioState?.route
+        if (routeFlags != null) {
+            if ((routeFlags and CallAudioState.ROUTE_BLUETOOTH) != 0) return AudioOutputRoute.BLUETOOTH
+            if ((routeFlags and CallAudioState.ROUTE_SPEAKER) != 0) return AudioOutputRoute.SPEAKER
+            if ((routeFlags and CallAudioState.ROUTE_WIRED_HEADSET) != 0) return AudioOutputRoute.HEADPHONES
+        }
+        return when (_audioDeviceMode.value) {
+            AudioDeviceMode.BLUETOOTH -> AudioOutputRoute.BLUETOOTH
+            AudioDeviceMode.SPEAKER -> AudioOutputRoute.SPEAKER
+            AudioDeviceMode.EARPIECE -> {
+                val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val hasWired = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && am != null) {
+                    am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { dev ->
+                        dev.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            dev.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                            dev.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET
+                    }
+                } else {
+                    try { am?.isWiredHeadsetOn == true } catch (_: Throwable) { false }
+                }
+                if (hasWired) AudioOutputRoute.HEADPHONES else AudioOutputRoute.EARPIECE
+            }
+        }
+    }
+
+    private fun applyAudioLabToSimCall(ctx: Context, route: AudioOutputRoute, forceVolume: Boolean) {
+        lastAppliedSimRoute = route
+        applySimMicAudioHints(ctx)
+        if (manualVolumeAdjustedInCall && !forceVolume) return
+
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val settings = audioLabSettings
+        val routeDb = settings.dbForRoute(route)
+        val stream = if (route == AudioOutputRoute.BLUETOOTH) {
+            @Suppress("DEPRECATION")
+            val scoOn = try { am.isBluetoothScoOn } catch (_: Throwable) { false }
+            if (scoOn) 6 else AudioManager.STREAM_VOICE_CALL
+        } else {
+            AudioManager.STREAM_VOICE_CALL
+        }
+        try {
+            val maxVol = am.getStreamMaxVolume(stream).coerceAtLeast(1)
+            val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { am.getStreamMinVolume(stream) }.getOrDefault(0)
+            } else 0
+            val target = AudioLabMath.simRouteDbToStreamIndex(routeDb, minVol, maxVol)
+            am.setStreamVolume(stream, target, 0)
+            if (stream != AudioManager.STREAM_VOICE_CALL) {
+                val vcMax = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL).coerceAtLeast(1)
+                val vcMin = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching { am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(0)
+                } else 0
+                am.setStreamVolume(
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioLabMath.simRouteDbToStreamIndex(routeDb, vcMin, vcMax),
+                    0
+                )
+            }
+            Log.d(TAG, "Applied Audio Lab to SIM call: route=$route db=$routeDb target=$target/$maxVol")
+        } catch (t: Throwable) {
+            Log.w(TAG, "applyAudioLabToSimCall failed: ${t.message}")
+        }
+    }
+
+    private fun applySimMicAudioHints(ctx: Context) {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            val ns = if (simNsEnabled) "on" else "off"
+            val aec = if (simEcEnabled) "on" else "off"
+            val agc = if (simAgcEnabled) "on" else "off"
+            val boost = if (audioLabSettings.micGainDb >= 3) "high" else "normal"
+            am.setParameters("noise_suppression=$ns;aec=$aec;agc=$agc;mic_gain_mode=$boost")
+        }
+    }
+
     fun sendDtmf(digit: Char) {
-        val call = activeCall ?: return
+        val call = activeCall ?: trackedCalls.firstOrNull() ?: return
         try {
             call.playDtmfTone(digit)
             scope.launch {

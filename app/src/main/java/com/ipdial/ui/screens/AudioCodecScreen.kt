@@ -540,7 +540,11 @@ fun SimHdStatusCard() {
                 }
             }
             Text(
-                text = "SIM HD calls depend on VoLTE / 5G Calling or Wi-Fi Calling being enabled for your SIM and supported by both carriers. When active, an HD badge appears on incoming and active call screens.",
+                text = if (isReady) {
+                    "Carrier HD network detected (AMR-WB / EVS wideband codec active when peer supports HD). Audio Lab volume & mic tuning also apply automatically to SIM calls."
+                } else {
+                    "SIM cellular voice codecs (EVS / AMR-WB HD / AMR) are carrier-managed via VoLTE, 5G Calling, or Wi-Fi Calling. Audio Lab volume & mic tuning still apply to all SIM calls."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

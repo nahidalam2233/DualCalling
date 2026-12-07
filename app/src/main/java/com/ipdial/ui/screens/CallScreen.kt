@@ -26,15 +26,23 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,17 +67,25 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.ipdial.data.model.AudioDeviceMode
 import com.ipdial.data.model.CallSession
 import com.ipdial.data.model.CallState
+import com.ipdial.data.model.CallingBorderStyle
+import com.ipdial.data.model.CallingScreenLabSettings
+import com.ipdial.data.model.CallingScreenLayout
+import com.ipdial.data.model.CallingTimerStyle
 import com.ipdial.ui.SipViewModel
 import com.ipdial.ui.components.ContactAvatar
+import com.ipdial.ui.screens.call.AddCallBottomSheet
 import com.ipdial.ui.screens.call.CallControls
+import com.ipdial.ui.screens.call.ConferenceParticipantsBottomSheet
 import com.ipdial.ui.screens.call.HdAudioBadge
 import com.ipdial.ui.screens.call.InCallDialpad
+import com.ipdial.ui.screens.call.MultiCallConferenceStrip
 import com.ipdial.ui.screens.call.PulsingStateLabel
 import com.ipdial.ui.screens.call.formatDuration
 import com.ipdial.ui.theme.EndRed
@@ -122,6 +138,17 @@ fun CallScreen(
     val contacts by vm.contacts.collectAsState()
     val audioDeviceMode by vm.audioDeviceMode.collectAsState()
     val fullScreenPhotoEnabled by vm.fullScreenContactPhoto.collectAsState()
+    val callingLab by vm.callingScreenLabSettings.collectAsState()
+    val multiCallState by vm.multiCallState.collectAsState()
+
+    var showAddCallSheet by remember { mutableStateOf(false) }
+    var showParticipantsSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(multiCallState.participants.size, multiCallState.isConference) {
+        if (multiCallState.participants.size < 2 && !multiCallState.isConference) {
+            showParticipantsSheet = false
+        }
+    }
 
     val account = accounts.firstOrNull { it.id == activeSession.accountId }
     val simLabel = activeSession.lineLabel.ifBlank { account?.displayName ?: "" }
@@ -199,8 +226,10 @@ fun CallScreen(
         }
     }
 
-    val textColor = if (showFullScreenPhoto) Color.White else MaterialTheme.colorScheme.onBackground
-    val subtitleColor = if (showFullScreenPhoto) Color.White.copy(alpha = 0.82f) else MaterialTheme.colorScheme.onSurfaceVariant
+    val isImmersiveBackdrop = !showFullScreenPhoto && !isGlass && callingLab.layout == CallingScreenLayout.IMMERSIVE
+    val useLightStageForeground = showFullScreenPhoto || isImmersiveBackdrop
+    val textColor = if (useLightStageForeground) Color.White else MaterialTheme.colorScheme.onBackground
+    val subtitleColor = if (useLightStageForeground) Color.White.copy(alpha = 0.82f) else MaterialTheme.colorScheme.onSurfaceVariant
 
     // Call timer — synced to activeCallStartTime so reopening CallActivity or rotating keeps exact duration.
     LaunchedEffect(activeSession.callId) {
@@ -275,6 +304,20 @@ fun CallScreen(
                 )
             } else if (isGlass) {
                 GlassCallBackdrop(mode = glassMode)
+            } else if (isImmersiveBackdrop) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color(0xFF0E1B24),
+                                    Color(0xFF142B34),
+                                    Color(0xFF0A1219)
+                                )
+                            )
+                        )
+                )
             } else {
                 Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
             }
@@ -289,12 +332,13 @@ fun CallScreen(
                     .navigationBarsPadding(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
+                Column(
                     modifier = Modifier
                         .weight(0.85f)
                         .fillMaxHeight()
                         .padding(start = 16.dp, end = 8.dp),
-                    contentAlignment = Alignment.Center
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     CallHeader(
                         displayName = displayName,
@@ -310,9 +354,20 @@ fun CallScreen(
                         avatarName = displayName,
                         textColor = textColor,
                         subtitleColor = subtitleColor,
-                        photoMode = showFullScreenPhoto,
-                        compact = true
+                        photoMode = useLightStageForeground,
+                        compact = true,
+                        callingLab = callingLab
                     )
+                    if (multiCallState.participants.size >= 2 || multiCallState.isConference) {
+                        Spacer(Modifier.height(10.dp))
+                        MultiCallConferenceStrip(
+                            multiCallState = multiCallState,
+                            photoMode = useLightStageForeground,
+                            onMerge = { vm.mergeConference() },
+                            onSwap = { vm.swapCalls() },
+                            onManage = { showParticipantsSheet = true }
+                        )
+                    }
                 }
 
                 Column(
@@ -329,17 +384,34 @@ fun CallScreen(
                                 showDialpad = false
                             }
                         } else {
-                            CallControls(
-                                session = activeSession,
-                                isActive = isActive,
-                                onKeypad = { showDialpad = true },
-                                onMute = { vm.toggleMute() },
-                                onSpeaker = { vm.cycleAudioDevice() },
-                                onRecord = { vm.toggleRecording() },
-                                onHold = { vm.toggleHold() },
-                                audioDeviceMode = audioDeviceMode,
-                                photoMode = showFullScreenPhoto
-                            )
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (isActive) {
+                                    ManualCallVolumeBar(
+                                        session = activeSession,
+                                        audioDeviceMode = audioDeviceMode,
+                                        photoMode = showFullScreenPhoto
+                                    )
+                                }
+                                CallControls(
+                                    session = activeSession,
+                                    isActive = isActive,
+                                    onKeypad = { showDialpad = true },
+                                    onMute = { vm.toggleMute() },
+                                    onSpeaker = { vm.cycleAudioDevice() },
+                                    onRecord = { vm.toggleRecording() },
+                                    onHold = { vm.toggleHold() },
+                                    multiCallState = multiCallState,
+                                    onAddCall = { showAddCallSheet = true },
+                                    onMergeConference = { vm.mergeConference() },
+                                    onSwapCalls = { vm.swapCalls() },
+                                    onManageConference = { showParticipantsSheet = true },
+                                    audioDeviceMode = audioDeviceMode,
+                                    photoMode = showFullScreenPhoto
+                                )
+                            }
                         }
                     }
                     Spacer(Modifier.height(14.dp))
@@ -403,8 +475,20 @@ fun CallScreen(
                 avatarName = displayName,
                 textColor = textColor,
                 subtitleColor = subtitleColor,
-                photoMode = showFullScreenPhoto
+                photoMode = useLightStageForeground,
+                callingLab = callingLab
             )
+
+            if (multiCallState.participants.size >= 2 || multiCallState.isConference) {
+                Spacer(Modifier.height(10.dp))
+                MultiCallConferenceStrip(
+                    multiCallState = multiCallState,
+                    photoMode = useLightStageForeground,
+                    onMerge = { vm.mergeConference() },
+                    onSwap = { vm.swapCalls() },
+                    onManage = { showParticipantsSheet = true }
+                )
+            }
 
             Spacer(Modifier.weight(1f))
 
@@ -415,17 +499,34 @@ fun CallScreen(
                         showDialpad = false
                     }
                 } else {
-                    CallControls(
-                        session = activeSession,
-                        isActive = isActive,
-                        onKeypad = { showDialpad = true },
-                        onMute = { vm.toggleMute() },
-                        onSpeaker = { vm.cycleAudioDevice() },
-                        onRecord = { vm.toggleRecording() },
-                        onHold = { vm.toggleHold() },
-                        audioDeviceMode = audioDeviceMode,
-                        photoMode = showFullScreenPhoto
-                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        if (isActive) {
+                            ManualCallVolumeBar(
+                                session = activeSession,
+                                audioDeviceMode = audioDeviceMode,
+                                photoMode = showFullScreenPhoto
+                            )
+                        }
+                        CallControls(
+                            session = activeSession,
+                            isActive = isActive,
+                            onKeypad = { showDialpad = true },
+                            onMute = { vm.toggleMute() },
+                            onSpeaker = { vm.cycleAudioDevice() },
+                            onRecord = { vm.toggleRecording() },
+                            onHold = { vm.toggleHold() },
+                            multiCallState = multiCallState,
+                            onAddCall = { showAddCallSheet = true },
+                            onMergeConference = { vm.mergeConference() },
+                            onSwapCalls = { vm.swapCalls() },
+                            onManageConference = { showParticipantsSheet = true },
+                            audioDeviceMode = audioDeviceMode,
+                            photoMode = showFullScreenPhoto
+                        )
+                    }
                 }
             }
 
@@ -472,6 +573,31 @@ fun CallScreen(
             }
         }
         }
+
+        if (showAddCallSheet) {
+            AddCallBottomSheet(
+                contacts = contacts,
+                isConferenceActive = multiCallState.isConference,
+                onDismiss = { showAddCallSheet = false },
+                onPlaceAddCall = { number, name ->
+                    showAddCallSheet = false
+                    vm.addCallToConference(number, name)
+                }
+            )
+        }
+
+        if (showParticipantsSheet) {
+            ConferenceParticipantsBottomSheet(
+                multiCallState = multiCallState,
+                onDismiss = { showParticipantsSheet = false },
+                onAddCall = { showAddCallSheet = true },
+                onMergeConference = { vm.mergeConference() },
+                onSwapCalls = { vm.swapCalls() },
+                onFocusParticipant = { vm.focusConferenceParticipant(it) },
+                onSeparateParticipant = { vm.separateConferenceParticipant(it) },
+                onDisconnectParticipant = { vm.disconnectConferenceParticipant(it) }
+            )
+        }
     }
 }
 
@@ -491,7 +617,8 @@ private fun CallHeader(
     textColor: Color,
     subtitleColor: Color,
     photoMode: Boolean = false,
-    compact: Boolean = false
+    compact: Boolean = false,
+    callingLab: CallingScreenLabSettings = CallingScreenLabSettings()
 ) {
     val avatarSize = if (compact) 84.dp else 116.dp
     val ringFrameSize = if (compact) 112.dp else 152.dp
@@ -515,13 +642,19 @@ private fun CallHeader(
         AudioDeviceMode.EARPIECE -> "Earpiece"
     }
 
-    // In full-screen photo mode, the circular avatar is hidden to avoid redundancy
-    // with the full-screen photo background. Text shadow ensures legibility on any image.
+    // In full-screen photo mode, text shadow ensures legibility on any image or immersive backdrop.
     val textShadow = if (photoMode) Shadow(
         color = Color.Black.copy(alpha = 0.85f),
         offset = Offset(0f, 2f),
         blurRadius = 6f
     ) else null
+
+    val avatarRingColor = when (callingLab.borderStyle) {
+        CallingBorderStyle.ACCENT_GLOW -> MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+        CallingBorderStyle.CRISP_OUTLINE -> Color.White
+        CallingBorderStyle.NONE -> Color.Transparent
+        CallingBorderStyle.SOFT -> Color.White.copy(alpha = 0.85f)
+    }
 
     val headerContent: @Composable () -> Unit = {
         Column(
@@ -529,7 +662,7 @@ private fun CallHeader(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.fillMaxWidth()
         ) {
-            if (simLabel.isNotBlank()) {
+            if (callingLab.showLineBadge && simLabel.isNotBlank()) {
                 Text(
                     simLabel,
                     style = MaterialTheme.typography.labelLarge.copy(shadow = textShadow),
@@ -539,30 +672,41 @@ private fun CallHeader(
             }
 
             val isGlass = LocalGlassMode.current != GlassMode.None
-            if (!photoMode) {
+            val actualPhotoFullScreen = photoMode && callingLab.layout != CallingScreenLayout.IMMERSIVE
+            if (!actualPhotoFullScreen) {
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.size(ringFrameSize)) {
-                    if (isGlass) {
+                    if (isGlass || callingLab.borderStyle == CallingBorderStyle.ACCENT_GLOW) {
                         Box(
                             modifier = Modifier
                                 .size(avatarSize + 20.dp)
                                 .blur(18.dp, BlurredEdgeTreatment.Unbounded)
-                                .background(avatarColor.copy(alpha = 0.36f), CircleShape)
+                                .background(
+                                    (if (callingLab.borderStyle == CallingBorderStyle.ACCENT_GLOW) MaterialTheme.colorScheme.primary else avatarColor).copy(alpha = 0.36f),
+                                    CircleShape
+                                )
                         )
                     }
                     if (isActive) {
-                        Box(
-                            modifier = Modifier
-                                .size(glowRingSize)
-                                .scale(glowScale)
-                                .border(glowRingWidth, Color(0xFF35B978).copy(alpha = 0.18f), CircleShape)
-                        )
-                        AudioWaveform(
-                            modifier = Modifier.fillMaxWidth(),
-                            color = Color(0xFF35B978).copy(alpha = 0.65f),
-                            waveHeight = if (compact) 28.dp else 42.dp
-                        )
+                        if (callingLab.borderStyle != CallingBorderStyle.NONE) {
+                            Box(
+                                modifier = Modifier
+                                    .size(glowRingSize)
+                                    .scale(glowScale)
+                                    .border(
+                                        glowRingWidth,
+                                        (if (callingLab.borderStyle == CallingBorderStyle.ACCENT_GLOW) MaterialTheme.colorScheme.primary else Color(0xFF35B978)).copy(alpha = 0.22f),
+                                        CircleShape
+                                    )
+                            )
+                        }
+                        if (callingLab.showWaveform) {
+                            AudioWaveform(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = Color(0xFF35B978).copy(alpha = 0.65f),
+                                waveHeight = if (compact) 28.dp else 42.dp
+                            )
+                        }
                     } else {
-                        // Animated circular ripple around avatar while dialing (before call is received).
                         RippleRings(ringFrameSize = ringFrameSize, innerSize = avatarSize)
                     }
                     ContactAvatar(
@@ -571,7 +715,11 @@ private fun CallHeader(
                         size = avatarSize,
                         backgroundColor = avatarColor,
                         contentColor = Color.White,
-                        modifier = Modifier.border(if (compact) 2.dp else 3.dp, Color.White.copy(alpha = 0.85f), CircleShape)
+                        modifier = if (callingLab.borderStyle == CallingBorderStyle.NONE) {
+                            Modifier
+                        } else {
+                            Modifier.border(if (compact) 2.dp else 3.dp, avatarRingColor, CircleShape)
+                        }
                     )
                 }
                 Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
@@ -599,14 +747,59 @@ private fun CallHeader(
             }
             Spacer(Modifier.height(8.dp))
             if (isActive) {
-                Text(
-                    formatDuration(elapsedSeconds),
-                    style = (if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium).copy(
-                        fontWeight = FontWeight.Bold,
-                        shadow = textShadow
-                    ),
-                    color = textColor
-                )
+                when (callingLab.timerStyle) {
+                    CallingTimerStyle.LIVE_PILL -> {
+                        Surface(
+                            color = Color(0xFF1DB976).copy(alpha = 0.18f),
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, Color(0xFF1DB976).copy(alpha = 0.45f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF21D07A))
+                                )
+                                Text(
+                                    formatDuration(elapsedSeconds),
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontFeatureSettings = "tnum",
+                                        shadow = textShadow
+                                    ),
+                                    color = textColor
+                                )
+                            }
+                        }
+                    }
+                    CallingTimerStyle.COMPACT_MONO -> {
+                        Text(
+                            formatDuration(elapsedSeconds),
+                            style = (if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineSmall).copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum",
+                                shadow = textShadow
+                            ),
+                            color = textColor
+                        )
+                    }
+                    CallingTimerStyle.STANDARD -> {
+                        Text(
+                            formatDuration(elapsedSeconds),
+                            style = (if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium).copy(
+                                fontWeight = FontWeight.Bold,
+                                shadow = textShadow
+                            ),
+                            color = textColor
+                        )
+                    }
+                }
                 Spacer(Modifier.height(4.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -617,12 +810,12 @@ private fun CallHeader(
                         style = MaterialTheme.typography.labelMedium.copy(shadow = textShadow),
                         color = subtitleColor
                     )
-                    if (!hdBadgeLabel.isNullOrBlank()) {
+                    if (callingLab.showHdBadge && !hdBadgeLabel.isNullOrBlank()) {
                         HdAudioBadge(label = hdBadgeLabel, photoMode = photoMode)
                     }
                 }
             } else {
-                val hasHdBadge = !hdBadgeLabel.isNullOrBlank()
+                val hasHdBadge = callingLab.showHdBadge && !hdBadgeLabel.isNullOrBlank()
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -642,7 +835,16 @@ private fun CallHeader(
     }
 
     val isGlassHeader = LocalGlassMode.current != GlassMode.None
-    if (isGlassHeader) {
+    val cardBorder: BorderStroke? = when {
+        callingLab.layout == CallingScreenLayout.MINIMAL -> null
+        callingLab.borderStyle == CallingBorderStyle.NONE -> null
+        callingLab.borderStyle == CallingBorderStyle.ACCENT_GLOW -> BorderStroke(1.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
+        callingLab.borderStyle == CallingBorderStyle.CRISP_OUTLINE -> BorderStroke(1.2.dp, (if (photoMode) Color.White else MaterialTheme.colorScheme.outline).copy(alpha = 0.6f))
+        callingLab.borderStyle == CallingBorderStyle.SOFT && photoMode -> BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))
+        callingLab.borderStyle == CallingBorderStyle.SOFT -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+        else -> null
+    }
+    if (isGlassHeader && callingLab.layout != CallingScreenLayout.MINIMAL) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -672,15 +874,28 @@ private fun CallHeader(
                 headerContent()
             }
         }
+    } else if (callingLab.layout == CallingScreenLayout.MINIMAL) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = if (compact) 10.dp else 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            headerContent()
+        }
     } else {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp),
             shape = RoundedCornerShape(28.dp),
-            color = if (photoMode) Color.Black.copy(alpha = 0.48f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
-            border = if (photoMode) BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)) else null,
-            tonalElevation = if (photoMode) 0.dp else 4.dp
+            color = when {
+                callingLab.layout == CallingScreenLayout.IMMERSIVE && !isGlassHeader -> Color.White.copy(alpha = 0.08f)
+                photoMode -> Color.Black.copy(alpha = 0.48f)
+                else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+            },
+            border = cardBorder,
+            tonalElevation = if (photoMode || callingLab.layout == CallingScreenLayout.IMMERSIVE) 0.dp else 4.dp
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = if (compact) 12.dp else 20.dp),
@@ -769,6 +984,151 @@ private fun AudioWaveform(modifier: Modifier = Modifier, color: Color, waveHeigh
                     .clip(RoundedCornerShape(4.dp))
                     .background(color)
             )
+        }
+    }
+}
+
+@Composable
+private fun ManualCallVolumeBar(
+    session: CallSession,
+    audioDeviceMode: AudioDeviceMode,
+    photoMode: Boolean
+) {
+    val context = LocalContext.current
+    val isBluetooth = audioDeviceMode == AudioDeviceMode.BLUETOOTH
+    var volumeFraction by remember(session.callId, audioDeviceMode) {
+        mutableFloatStateOf(com.ipdial.util.CallVolumeHelper.readVoiceVolumeSnapshot(context, isBluetooth).fraction)
+    }
+
+    LaunchedEffect(session.callId, audioDeviceMode) {
+        volumeFraction = com.ipdial.util.CallVolumeHelper.readVoiceVolumeSnapshot(context, isBluetooth).fraction
+    }
+
+    DisposableEffect(context, isBluetooth, session.callId) {
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(ctx: android.content.Context?, intent: android.content.Intent?) {
+                if (intent?.action == "android.media.VOLUME_CHANGED_ACTION") {
+                    volumeFraction = com.ipdial.util.CallVolumeHelper.readVoiceVolumeSnapshot(context, isBluetooth).fraction
+                }
+            }
+        }
+        val filter = android.content.IntentFilter("android.media.VOLUME_CHANGED_ACTION")
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                context,
+                receiver,
+                filter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
+        onDispose {
+            runCatching { context.unregisterReceiver(receiver) }
+        }
+    }
+
+    val isGlass = LocalGlassMode.current != GlassMode.None
+    val contentColor = if (photoMode) Color.White else MaterialTheme.colorScheme.onSurface
+    val surfaceBg = when {
+        photoMode -> Color.Black.copy(alpha = 0.45f)
+        isGlass -> MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)
+        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = surfaceBg,
+        border = if (photoMode || isGlass) BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)) else null,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp)
+            .testTag("call_manual_volume_bar")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = {
+                    val snap = com.ipdial.util.CallVolumeHelper.stepManualCallVolume(
+                        context = context,
+                        deltaSteps = -1,
+                        session = session,
+                        isBluetooth = isBluetooth
+                    )
+                    volumeFraction = snap.fraction
+                },
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("call_volume_down_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Remove,
+                    contentDescription = "Decrease call volume",
+                    tint = contentColor
+                )
+            }
+
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                contentDescription = null,
+                tint = Color(0xFF35B978),
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+
+            Slider(
+                value = volumeFraction,
+                onValueChange = { next ->
+                    volumeFraction = next
+                    com.ipdial.util.CallVolumeHelper.setManualCallVolumeFraction(
+                        context = context,
+                        fraction = next,
+                        session = session,
+                        isBluetooth = isBluetooth,
+                        showSystemUi = false
+                    )
+                },
+                valueRange = 0f..1f,
+                colors = SliderDefaults.colors(
+                    thumbColor = Color(0xFF35B978),
+                    activeTrackColor = Color(0xFF35B978),
+                    inactiveTrackColor = contentColor.copy(alpha = 0.22f)
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("call_volume_slider")
+            )
+
+            Text(
+                text = "${(volumeFraction * 100f).toInt()}%",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = contentColor,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+
+            IconButton(
+                onClick = {
+                    val snap = com.ipdial.util.CallVolumeHelper.stepManualCallVolume(
+                        context = context,
+                        deltaSteps = +1,
+                        session = session,
+                        isBluetooth = isBluetooth
+                    )
+                    volumeFraction = snap.fraction
+                },
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("call_volume_up_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = "Increase call volume",
+                    tint = contentColor
+                )
+            }
         }
     }
 }

@@ -131,6 +131,7 @@ class CallActivity : ComponentActivity() {
         setContent {
             val themeMode by vm.themeMode.collectAsState()
             val fontMultiplier by vm.fontSizeMultiplier.collectAsState()
+            val uiLab by vm.uiLabSettings.collectAsState()
             val liveSession by vm.callSession.collectAsState()
 
             var lastSessionSnapshot by remember { mutableStateOf(liveSession) }
@@ -161,7 +162,8 @@ class CallActivity : ComponentActivity() {
 
             IPDialTheme(
                 themeMode = themeMode,
-                fontMultiplier = fontMultiplier
+                fontMultiplier = fontMultiplier,
+                uiLab = uiLab
             ) {
                 val pendingSimSelection by SimCallManager.pendingAccountSelection.collectAsState()
                 val active = liveSession

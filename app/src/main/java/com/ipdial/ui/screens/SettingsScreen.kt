@@ -74,6 +74,9 @@ fun SettingsScreen(
     onNavigateToBackup: () -> Unit = {},
     onNavigateToSpeedDial: () -> Unit = {},
     onNavigateToBlockedNumbers: () -> Unit = {},
+    onNavigateToAudioLab: () -> Unit = {},
+    onNavigateToDynamicIsland: () -> Unit = {},
+    onNavigateToAppearanceLanguage: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -90,11 +93,15 @@ fun SettingsScreen(
     var canUseFullScreenIntent by remember {
         mutableStateOf(com.ipdial.service.IncomingCallPresentationHelper.canUseFullScreenIntent(context))
     }
+    var hasOverlayPermission by remember {
+        mutableStateOf(com.ipdial.service.DynamicIslandOverlayManager.hasOverlayPermission(context))
+    }
     val defaultDialerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         isDefaultDialer = com.ipdial.service.sim.DefaultDialerHelper.isDefaultDialer(context)
         canUseFullScreenIntent = com.ipdial.service.IncomingCallPresentationHelper.canUseFullScreenIntent(context)
+        hasOverlayPermission = com.ipdial.service.DynamicIslandOverlayManager.hasOverlayPermission(context)
         vm.refreshSimAccounts()
     }
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -103,6 +110,7 @@ fun SettingsScreen(
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 isDefaultDialer = com.ipdial.service.sim.DefaultDialerHelper.isDefaultDialer(context)
                 canUseFullScreenIntent = com.ipdial.service.IncomingCallPresentationHelper.canUseFullScreenIntent(context)
+                hasOverlayPermission = com.ipdial.service.DynamicIslandOverlayManager.hasOverlayPermission(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -672,6 +680,29 @@ fun SettingsScreen(
                 )
             }
 
+            item {
+                val di by vm.dynamicIslandSettings.collectAsState()
+                val diSubtitle = when {
+                    !di.enabled -> "Off — floating call capsule & controls"
+                    !hasOverlayPermission -> "Permission required — tap to allow overlay"
+                    else -> "${di.style.label} • ${di.size.label}"
+                }
+                SettingsRow(
+                    icon = Icons.Default.Layers,
+                    title = "Dynamic Island",
+                    subtitle = diSubtitle,
+                    trailing = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    onClick = onNavigateToDynamicIsland,
+                    modifier = Modifier.testTag("settings_dynamic_island_row")
+                )
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 item {
                     SettingsRow(
@@ -855,6 +886,23 @@ fun SettingsScreen(
             // ── Appearance ──
             stickyHeader { SettingsSection("Appearance") }
             item {
+                val uiLab by vm.uiLabSettings.collectAsState()
+                SettingsRow(
+                    icon = Icons.Default.Palette,
+                    title = "Appearance & Language",
+                    subtitle = "Dial Pad Lab · Calling Screen Lab · UI Lab · ${uiLab.language.label}",
+                    trailing = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    modifier = Modifier.testTag("settings_appearance_language_row"),
+                    onClick = onNavigateToAppearanceLanguage
+                )
+            }
+            item {
                 val fontSizeLabel = fontSizeOptions.find { it.second == fontSizeMultiplier }?.first ?: "Normal"
                 SettingsRow(
                     icon = Icons.Default.TextFields,
@@ -896,6 +944,23 @@ fun SettingsScreen(
 
             // ── Audio & Codecs ──
             stickyHeader { SettingsSection("Audio & Codecs") }
+            item {
+                val audioLab by vm.audioLabSettings.collectAsState()
+                SettingsRow(
+                    icon = Icons.Default.Tune,
+                    title = "Audio Lab",
+                    subtitle = "Output: ${audioLab.outputPreset.label} • Mic: ${audioLab.micPreset.label.substringBefore(" (")}",
+                    trailing = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    modifier = Modifier.testTag("settings_audio_lab_row"),
+                    onClick = { onNavigateToAudioLab() }
+                )
+            }
             item {
                 SettingsRow(
                     icon = Icons.Default.Audiotrack,

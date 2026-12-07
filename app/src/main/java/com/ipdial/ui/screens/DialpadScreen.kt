@@ -92,6 +92,7 @@ fun DialpadScreen(
     val contacts by vm.contacts.collectAsState()
     val mostCalled by vm.mostCalledContacts.collectAsState()
     val keypadDesign by vm.keypadDesign.collectAsState()
+    val dialPadLab by vm.dialPadLabSettings.collectAsState()
     val dialpadVibrate by vm.dialpadVibrate.collectAsState()
     val dialpadBeep by vm.dialpadBeep.collectAsState()
     val speedDials by vm.speedDials.collectAsState()
@@ -330,6 +331,7 @@ fun DialpadScreen(
                                 vibrateOnPress = dialpadVibrate,
                                 speedDialDigits = speedDialDigits,
                                 onSpeedDialLongPress = onSpeedDialLongPress,
+                                dialPadLab = dialPadLab,
                             )
                         } else {
                             Row(
@@ -349,6 +351,7 @@ fun DialpadScreen(
                                     vibrateOnPress = dialpadVibrate,
                                     speedDialDigits = speedDialDigits,
                                     onSpeedDialLongPress = onSpeedDialLongPress,
+                                    dialPadLab = dialPadLab,
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Box(
@@ -686,6 +689,7 @@ fun DialpadScreen(
                     vibrateOnPress = dialpadVibrate,
                     speedDialDigits = speedDialDigits,
                     onSpeedDialLongPress = onSpeedDialLongPress,
+                    dialPadLab = dialPadLab,
                 )
 
                 if (keypadDesign != KeypadDesign.Ring) {
@@ -737,10 +741,15 @@ fun DialpadScreen(
                             }
                         }
                     } else {
+                        val standardBtnWidth = when (dialPadLab.callButtonStyle) {
+                            com.ipdial.data.model.DialPadCallButtonStyle.WIDE_BAR -> if (isWide) 300.dp else 256.dp
+                            com.ipdial.data.model.DialPadCallButtonStyle.COMPACT_CIRCLE -> if (isWide) 72.dp else 64.dp
+                            com.ipdial.data.model.DialPadCallButtonStyle.CLASSIC -> if (isWide) 220.dp else 150.dp
+                        }
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .width(if (isWide) 220.dp else 150.dp)
+                                .width(standardBtnWidth)
                                 .height(if (isWide) 72.dp else 62.dp)
                         ) {
                             if (isGlass) {
@@ -758,12 +767,25 @@ fun DialpadScreen(
                                     .then(if (isGlass) Modifier else Modifier.background(ForestGreen))
                                     .clickableWithRipple(onClick = callAction)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Call,
-                                    contentDescription = "Call",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(if (isWide) 34.dp else 28.dp)
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Call,
+                                        contentDescription = "Call",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(if (isWide) 34.dp else 28.dp)
+                                    )
+                                    if (dialPadLab.callButtonStyle == com.ipdial.data.model.DialPadCallButtonStyle.WIDE_BAR) {
+                                        Text(
+                                            text = "Call",
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

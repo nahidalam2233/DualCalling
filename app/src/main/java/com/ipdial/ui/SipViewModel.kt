@@ -25,23 +25,35 @@ import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
 import com.ipdial.AppState
 import com.ipdial.data.model.AudioDeviceMode
+import com.ipdial.data.model.AudioLabMath
+import com.ipdial.data.model.AudioLabSettings
+import com.ipdial.data.model.AudioOutputPreset
+import com.ipdial.data.model.AudioOutputRoute
 import com.ipdial.data.model.BlockedNumber
 import com.ipdial.data.model.CallBlockMatcher
+import com.ipdial.data.model.CallingScreenLabSettings
+import com.ipdial.data.model.DialPadLabSettings
+import com.ipdial.data.model.DynamicIslandPolicy
+import com.ipdial.data.model.DynamicIslandSettings
+import com.ipdial.data.model.MicProfilePreset
 import com.ipdial.data.model.CallDirection
 import com.ipdial.data.model.CallLogEntry
 import com.ipdial.data.model.CallSession
 import com.ipdial.data.model.CallState
 import com.ipdial.data.model.CallTransport
+import com.ipdial.data.model.ConferenceParticipant
 import com.ipdial.data.model.Contact
 import com.ipdial.data.model.IncomingCallMode
 import com.ipdial.data.model.InspectStatus
 import com.ipdial.data.model.KeypadDesign
+import com.ipdial.data.model.MultiCallState
 import com.ipdial.data.model.RegStatus
 import com.ipdial.data.model.SipAccount
 import com.ipdial.data.model.SpeedDialEntry
 import com.ipdial.data.model.ThemeMode
 import com.ipdial.data.model.Transport
 import com.ipdial.data.model.TurnTransport
+import com.ipdial.data.model.UiLabSettings
 import com.ipdial.data.backup.BackupArchivePreview
 import com.ipdial.data.backup.BackupFrequency
 import com.ipdial.data.backup.BackupManager
@@ -268,6 +280,21 @@ class SipViewModel @JvmOverloads constructor(
 
     val blockUnknownCallers: StateFlow<Boolean> = repo.blockUnknownCallers
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val audioLabSettings: StateFlow<AudioLabSettings> = repo.audioLabSettings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AudioLabSettings())
+
+    val dynamicIslandSettings: StateFlow<DynamicIslandSettings> = repo.dynamicIslandSettings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, DynamicIslandSettings())
+
+    val dialPadLabSettings: StateFlow<DialPadLabSettings> = repo.dialPadLabSettings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, DialPadLabSettings())
+
+    val callingScreenLabSettings: StateFlow<CallingScreenLabSettings> = repo.callingScreenLabSettings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, CallingScreenLabSettings())
+
+    val uiLabSettings: StateFlow<UiLabSettings> = repo.uiLabSettings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, UiLabSettings())
 
     val backupSettings: StateFlow<BackupSettings> = repo.backupSettings
         .stateIn(viewModelScope, SharingStarted.Eagerly, BackupSettings())
@@ -763,6 +790,100 @@ class SipViewModel @JvmOverloads constructor(
         val ns = globalNsEnabled.value
         val agc = globalAgcEnabled.value
         com.ipdial.service.SipEngine.applyGlobalAudioSettings(ec, ns, agc)
+        SimCallManager.updateMicProcessingSettings(ec, ns, agc)
+    }
+
+    fun selectAudioLabOutputPreset(preset: AudioOutputPreset) {
+        val updated = AudioLabMath.applyOutputPreset(audioLabSettings.value, preset)
+        SipAudioController.updateAudioLabSettings(updated)
+        SimCallManager.updateAudioLabSettings(updated)
+        viewModelScope.launch { repo.saveAudioLabSettings(updated) }
+    }
+
+    fun adjustAudioLabOutputDb(route: AudioOutputRoute, deltaDb: Int) {
+        val updated = AudioLabMath.updateRouteDb(audioLabSettings.value, route, deltaDb)
+        SipAudioController.updateAudioLabSettings(updated)
+        SimCallManager.updateAudioLabSettings(updated)
+        viewModelScope.launch { repo.saveAudioLabSettings(updated) }
+    }
+
+    fun resetAudioLabOutputToAuto(route: AudioOutputRoute) {
+        val updated = AudioLabMath.resetRouteToAuto(audioLabSettings.value, route)
+        SipAudioController.updateAudioLabSettings(updated)
+        SimCallManager.updateAudioLabSettings(updated)
+        viewModelScope.launch { repo.saveAudioLabSettings(updated) }
+    }
+
+    fun selectMicProfilePreset(preset: MicProfilePreset) {
+        val updated = AudioLabMath.applyMicPreset(audioLabSettings.value, preset)
+        SipAudioController.updateAudioLabSettings(updated)
+        SimCallManager.updateAudioLabSettings(updated)
+        viewModelScope.launch { repo.saveAudioLabSettings(updated) }
+        when (preset) {
+            MicProfilePreset.AUTO -> {
+                viewModelScope.launch {
+                    repo.setGlobalAgcEnabled(true)
+                    repo.setGlobalEcEnabled(true)
+                    repo.setGlobalNsEnabled(true)
+                    reapplyGlobalAudioSettings()
+                }
+            }
+            MicProfilePreset.NATURAL -> {
+                viewModelScope.launch {
+                    repo.setGlobalAgcEnabled(false)
+                    repo.setGlobalEcEnabled(false)
+                    repo.setGlobalNsEnabled(false)
+                    reapplyGlobalAudioSettings()
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    fun setMicGainDb(gainDb: Int) {
+        val clamped = gainDb.coerceIn(AudioLabMath.MIN_MIC_DB, AudioLabMath.MAX_MIC_DB)
+        val updated = audioLabSettings.value.copy(
+            micPreset = MicProfilePreset.MANUAL,
+            micGainDb = clamped
+        )
+        SipAudioController.updateAudioLabSettings(updated)
+        SimCallManager.updateAudioLabSettings(updated)
+        viewModelScope.launch { repo.saveAudioLabSettings(updated) }
+    }
+
+    fun updateDynamicIslandSettings(transform: (DynamicIslandSettings) -> DynamicIslandSettings) {
+        val updated = DynamicIslandPolicy.sanitize(transform(dynamicIslandSettings.value))
+        viewModelScope.launch { repo.saveDynamicIslandSettings(updated) }
+    }
+
+    fun resetDynamicIslandPosition() {
+        updateDynamicIslandSettings {
+            it.copy(topMarginDp = 10, offsetXFraction = 0f, offsetYDp = 0)
+        }
+    }
+
+    fun startDynamicIslandLivePreview() {
+        com.ipdial.service.DynamicIslandOverlayManager.init(getApplication())
+        com.ipdial.service.DynamicIslandOverlayManager.startLivePreview()
+    }
+
+    fun stopDynamicIslandLivePreview() {
+        com.ipdial.service.DynamicIslandOverlayManager.stopLivePreview()
+    }
+
+    fun updateDialPadLabSettings(transform: (DialPadLabSettings) -> DialPadLabSettings) {
+        val updated = transform(dialPadLabSettings.value)
+        viewModelScope.launch { repo.saveDialPadLabSettings(updated) }
+    }
+
+    fun updateCallingScreenLabSettings(transform: (CallingScreenLabSettings) -> CallingScreenLabSettings) {
+        val updated = transform(callingScreenLabSettings.value)
+        viewModelScope.launch { repo.saveCallingScreenLabSettings(updated) }
+    }
+
+    fun updateUiLabSettings(transform: (UiLabSettings) -> UiLabSettings) {
+        val updated = transform(uiLabSettings.value)
+        viewModelScope.launch { repo.saveUiLabSettings(updated) }
     }
 
     suspend fun clearCallHistory() {
@@ -799,6 +920,18 @@ class SipViewModel @JvmOverloads constructor(
     ) { session, sipBt, simBt ->
         if (session?.transport == CallTransport.SIM) simBt else sipBt
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val multiCallState: StateFlow<MultiCallState> = combine(
+        callSession,
+        SipEngine.multiCallState,
+        SimCallManager.multiCallState
+    ) { session, sipMulti, simMulti ->
+        when (session?.transport) {
+            CallTransport.SIM -> simMulti
+            CallTransport.SIP -> sipMulti
+            null -> MultiCallState()
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, MultiCallState())
 
     // Selected account for outgoing calls when multiple accounts are enabled
     private val _selectedAccountId = MutableStateFlow<String?>(null)
@@ -966,6 +1099,12 @@ class SipViewModel @JvmOverloads constructor(
         }
         viewModelScope.launch {
             repo.disableProximitySensor.collect { AppState.disableProximitySensor = it }
+        }
+        viewModelScope.launch {
+            repo.audioLabSettings.collect {
+                SipAudioController.updateAudioLabSettings(it)
+                SimCallManager.updateAudioLabSettings(it)
+            }
         }
         viewModelScope.launch {
             contactsRepo.allContacts.collect { _contacts.value = it }
@@ -1529,6 +1668,110 @@ class SipViewModel @JvmOverloads constructor(
             SimCallManager.toggleHold()
         } else {
             SipAudioController.holdCall(!(session?.isOnHold ?: false))
+        }
+    }
+
+    fun addCallToConference(rawNumber: String, displayName: String = "") {
+        val trimmed = rawNumber.trim()
+        if (trimmed.isBlank()) return
+        val session = callSession.value ?: return
+        val app = getApplication<Application>()
+
+        if (session.transport == CallTransport.SIM) {
+            if (UssdHelper.isUssdCode(trimmed)) {
+                Toast.makeText(app, "Cannot add a USSD code to a conference call", Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (ContextCompat.checkSelfPermission(app, android.Manifest.permission.CALL_PHONE)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                Toast.makeText(app, "Phone permission required for SIM calls", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val ok = SimCallManager.addSimCall(app, trimmed)
+            if (!ok) {
+                Toast.makeText(app, "Unable to place additional SIM call", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        if (UssdHelper.isUssdCode(trimmed)) {
+            Toast.makeText(app, "USSD codes cannot be added to an IP conference", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!isNetworkConnected()) {
+            Toast.makeText(app, "No internet connection", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val account = accounts.value.firstOrNull { it.id == session.accountId && it.isEnabled }
+            ?: activeAccount.value
+        if (account == null) {
+            Toast.makeText(app, "No active SIP account available", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val finalUri = SipEngine.formatDialUri(trimmed, account)
+        val userPart = finalUri.removePrefix("sip:").removePrefix("sips:").substringBefore('@').substringBefore(';')
+        if (finalUri.isBlank() || userPart.isBlank()) {
+            Toast.makeText(app, "Invalid destination", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolvedName = displayName.trim().ifBlank {
+                runCatching {
+                    findContactByNumber(trimmed)?.name
+                        ?: contactsRepo.lookupDeviceContactByNumber(trimmed)?.name
+                }.getOrNull().orEmpty()
+            }
+            val started = SipEngine.makeCall(account.id, finalUri, resolvedName, allowConcurrent = true)
+            if (!started) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(app, "Unable to add caller to conference", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun mergeConference() {
+        if (callSession.value?.transport == CallTransport.SIM) {
+            SimCallManager.mergeConference()
+        } else {
+            SipEngine.mergeSipCallsToConference()
+        }
+    }
+
+    fun swapCalls() {
+        if (callSession.value?.transport == CallTransport.SIM) {
+            SimCallManager.swapCalls()
+        } else {
+            SipEngine.swapSipCalls()
+        }
+    }
+
+    fun focusConferenceParticipant(participant: ConferenceParticipant) {
+        if (callSession.value?.transport == CallTransport.SIM) {
+            SimCallManager.focusParticipant(participant.id)
+        } else {
+            participant.callId?.let { SipEngine.focusSipCall(it) }
+        }
+    }
+
+    fun separateConferenceParticipant(participant: ConferenceParticipant) {
+        if (callSession.value?.transport == CallTransport.SIM) {
+            SimCallManager.separateParticipant(participant.id)
+        } else {
+            participant.callId?.let { SipEngine.separateSipCall(it) }
+        }
+    }
+
+    fun disconnectConferenceParticipant(participant: ConferenceParticipant) {
+        if (callSession.value?.transport == CallTransport.SIM) {
+            SimCallManager.disconnectParticipant(participant.id)
+        } else {
+            val id = participant.callId ?: return
+            viewModelScope.launch(Dispatchers.IO) {
+                SipEngine.hangupCall(id)
+            }
         }
     }
 

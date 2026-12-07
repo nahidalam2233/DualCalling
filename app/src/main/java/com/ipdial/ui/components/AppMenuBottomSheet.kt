@@ -28,11 +28,14 @@ import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.DisplaySettings
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
@@ -91,6 +94,11 @@ fun AppMenuBottomSheet(
     val scheduledCalls by vm.scheduledCalls.collectAsState()
     val speedDials by vm.speedDials.collectAsState()
     val blockedNumbers by vm.blockedNumbers.collectAsState()
+    val audioLab by vm.audioLabSettings.collectAsState()
+    val dynamicIsland by vm.dynamicIslandSettings.collectAsState()
+    val hasOverlayPerm = remember(dynamicIsland) {
+        com.ipdial.service.DynamicIslandOverlayManager.hasOverlayPermission(context)
+    }
     val glassMode = LocalGlassMode.current
     val isQuartz = glassMode == GlassMode.Quartz
     val isObsidian = glassMode == GlassMode.Obsidian
@@ -303,9 +311,140 @@ fun AppMenuBottomSheet(
                         onNavigate(NavDest.BlockedNumbers.route)
                     }
                 )
+                MenuGridItem(
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("menu_audio_lab"),
+                    icon = Icons.Default.Tune,
+                    title = "Audio Lab",
+                    subtitle = "${audioLab.outputPreset.label} level",
+                    tint = Color(0xFF5C6BC0),
+                    onClick = {
+                        onDismissRequest()
+                        onNavigate(NavDest.AudioLab.route)
+                    }
+                )
             }
 
             Spacer(Modifier.height(14.dp))
+
+            // Appearance & Language Quick Row
+            Surface(
+                onClick = {
+                    onDismissRequest()
+                    onNavigate(NavDest.AppearanceLanguage.route)
+                },
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("menu_appearance_language")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF8B5CF6).copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Palette,
+                            contentDescription = "Appearance & Language",
+                            tint = Color(0xFF8B5CF6),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Appearance & Language",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Dial Pad Lab · Calling Screen Lab · UI Lab",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForwardIos,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // Dynamic Island Quick Row
+            Surface(
+                onClick = {
+                    onDismissRequest()
+                    onNavigate(NavDest.DynamicIsland.route)
+                },
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("menu_dynamic_island")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF00ACC1).copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Layers,
+                            contentDescription = "Dynamic Island",
+                            tint = Color(0xFF00ACC1),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Dynamic Island",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = when {
+                                !dynamicIsland.enabled -> "Off — tap to enable & customize"
+                                !hasOverlayPerm -> "Allow Display Over Other Apps"
+                                else -> "${dynamicIsland.style.label} • ${dynamicIsland.size.label}"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForwardIos,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
 
             // 3. All Settings (Full Horizontal)
             Surface(

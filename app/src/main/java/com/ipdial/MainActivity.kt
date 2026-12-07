@@ -60,14 +60,17 @@ import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerDefaults
@@ -142,7 +145,9 @@ import com.ipdial.ui.components.FloatingPillNavBar
 import com.ipdial.ui.screens.AboutScreen
 import com.ipdial.ui.screens.AccountsScreen
 import com.ipdial.ui.screens.ActivityLogScreen
+import com.ipdial.ui.screens.AppearanceLanguageScreen
 import com.ipdial.ui.screens.AudioCodecScreen
+import com.ipdial.ui.screens.AudioLabScreen
 import com.ipdial.ui.screens.BackupScreen
 import com.ipdial.ui.screens.BalanceScreen
 import com.ipdial.ui.screens.BlockedNumbersScreen
@@ -152,11 +157,14 @@ import com.ipdial.data.scheduler.ScheduledCallAlertState
 import com.ipdial.data.scheduler.ScheduledCallStatus
 import com.ipdial.ui.screens.CallSchedulerScreen
 import com.ipdial.ui.screens.CallScreen
+import com.ipdial.ui.screens.CallingScreenLabScreen
 import com.ipdial.ui.screens.CallStatsScreen
 import com.ipdial.ui.screens.ContactDetailsScreen
 import com.ipdial.ui.screens.ContactsScreen
+import com.ipdial.ui.screens.DialPadLabScreen
 import com.ipdial.ui.screens.DialpadScreen
 import com.ipdial.ui.screens.DialpadStyleScreen
+import com.ipdial.ui.screens.DynamicIslandSettingsScreen
 import com.ipdial.ui.screens.home.HomeScreen
 import com.ipdial.ui.screens.IncomingCallScreen
 import com.ipdial.ui.screens.IncomingCallSettingsScreen
@@ -168,13 +176,29 @@ import com.ipdial.ui.screens.ServerInspectorScreen
 import com.ipdial.ui.screens.SettingsScreen
 import com.ipdial.ui.screens.SpeedDialScreen
 import com.ipdial.ui.screens.ThemeSettingsScreen
+import com.ipdial.ui.screens.UiLabScreen
 import com.ipdial.ui.theme.IPDialTheme
 import com.ipdial.ui.theme.glass
 import kotlinx.coroutines.launch
 
 object AppState {
+    private val _visibilityTick = kotlinx.coroutines.flow.MutableStateFlow(0)
+    val visibilityTick: kotlinx.coroutines.flow.StateFlow<Int> = _visibilityTick
+
     @Volatile var isMainActivityForeground = false
+        set(value) {
+            if (field != value) {
+                field = value
+                _visibilityTick.value += 1
+            }
+        }
     @Volatile var isCallActivityForeground = false
+        set(value) {
+            if (field != value) {
+                field = value
+                _visibilityTick.value += 1
+            }
+        }
     val isForeground: Boolean
         get() = isMainActivityForeground || isCallActivityForeground
     // Mirrors the "Disable proximity sensor" setting so the SIP service can skip the
@@ -411,6 +435,7 @@ class MainActivity : ComponentActivity() {
             val vm: SipViewModel = viewModel()
             val themeMode by vm.themeMode.collectAsState()
             val fontMultiplier by vm.fontSizeMultiplier.collectAsState()
+            val uiLab by vm.uiLabSettings.collectAsState()
 
             val callSession by vm.callSession.collectAsState()
             val activeScheduledAlert by ScheduledCallAlertState.activeAlert.collectAsState()
@@ -435,7 +460,8 @@ class MainActivity : ComponentActivity() {
 
             IPDialTheme(
                 themeMode = themeMode,
-                fontMultiplier = fontMultiplier
+                fontMultiplier = fontMultiplier,
+                uiLab = uiLab
             ) {
                 IPDialApp(
                     reopenTrigger = reopenTick.value,
@@ -792,6 +818,7 @@ sealed class NavDest(val route: String, val label: String, val icon: ImageVector
     object Logs    : NavDest("logs",    "Activity Log", Icons.AutoMirrored.Filled.List)
     object Privacy : NavDest("privacy",  "Privacy Policy", Icons.Default.PrivacyTip)
     object AudioCodecs : NavDest("audio_codecs", "Audio Codecs", Icons.Default.Audiotrack)
+    object AudioLab : NavDest("audio_lab", "Audio Lab", Icons.Default.Tune)
     object ThemeSettings : NavDest("theme_settings", "Theme", Icons.Default.Settings)
     object Backup : NavDest("backup", "Backup & Restore", Icons.Default.Folder)
     object SpeedDial : NavDest("speed_dial", "Speed Dial", Icons.Default.Speed)
@@ -801,6 +828,11 @@ sealed class NavDest(val route: String, val label: String, val icon: ImageVector
             "call_scheduler?name=${android.net.Uri.encode(name)}&number=${android.net.Uri.encode(number)}"
     }
     object IncomingCallStyle : NavDest("incoming_call_style", "Incoming Call Style", Icons.Default.Call)
+    object DynamicIsland : NavDest("dynamic_island", "Dynamic Island", Icons.Default.Layers)
+    object AppearanceLanguage : NavDest("appearance_language", "Appearance & Language", Icons.Default.Palette)
+    object DialPadLab : NavDest("dial_pad_lab", "Dial Pad Lab", Icons.Default.Dialpad)
+    object CallingScreenLab : NavDest("calling_screen_lab", "Calling Screen Lab", Icons.Default.Call)
+    object UiLab : NavDest("ui_lab", "UI Lab", Icons.Default.Palette)
     object DialpadStyle : NavDest("dialpad_style", "Dialpad Style", Icons.Default.Dialpad)
     object ServerInspector : NavDest("server_inspector", "Server Inspector", Icons.Default.NetworkCheck)
     object CallStats : NavDest("call_stats?contactId={contactId}&number={number}&title={title}", "Call Statistics", Icons.Default.BarChart) {
@@ -1191,6 +1223,7 @@ fun AppScaffold(
     onShowFullIncoming: () -> Unit
 ) {
     val isGlass = com.ipdial.ui.theme.LocalGlassMode.current != com.ipdial.ui.theme.GlassMode.None
+    val uiLab by vm.uiLabSettings.collectAsState()
 
     Box(
         modifier = Modifier
@@ -1218,6 +1251,7 @@ fun AppScaffold(
                 callSession = callSession,
                 showFullIncomingScreen = showFullIncomingScreen,
                 onOpenMenu = onOpenMenu,
+                uiLab = uiLab,
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
         }
@@ -1440,7 +1474,10 @@ fun AppNavHost(
                 onNavigateToServerInspector = { navController.navigate(NavDest.ServerInspector.route) },
                 onNavigateToBackup = { navController.navigate(NavDest.Backup.route) },
                 onNavigateToSpeedDial = { navController.navigate(NavDest.SpeedDial.route) },
-                onNavigateToBlockedNumbers = { navController.navigate(NavDest.BlockedNumbers.route) }
+                onNavigateToBlockedNumbers = { navController.navigate(NavDest.BlockedNumbers.route) },
+                onNavigateToAudioLab = { navController.navigate(NavDest.AudioLab.route) },
+                onNavigateToDynamicIsland = { navController.navigate(NavDest.DynamicIsland.route) },
+                onNavigateToAppearanceLanguage = { navController.navigate(NavDest.AppearanceLanguage.route) }
             ) 
         }
         composable(NavDest.Backup.route) {
@@ -1495,6 +1532,48 @@ fun AppNavHost(
                 vm = vm,
                 onBack = { navController.popBackStack() },
                 onOpenDrawer = onOpenMenu
+            )
+        }
+        composable(NavDest.AudioLab.route) {
+            AudioLabScreen(
+                vm = vm,
+                onBack = { navController.popBackStack() },
+                onNavigateToCodecs = { navController.navigate(NavDest.AudioCodecs.route) }
+            )
+        }
+        composable(NavDest.DynamicIsland.route) {
+            DynamicIslandSettingsScreen(
+                vm = vm,
+                onBack = { navController.popBackStack() }
+            )
+        }
+        composable(NavDest.AppearanceLanguage.route) {
+            AppearanceLanguageScreen(
+                vm = vm,
+                onBack = { navController.popBackStack() },
+                onNavigateToDialPadLab = { navController.navigate(NavDest.DialPadLab.route) },
+                onNavigateToCallingScreenLab = { navController.navigate(NavDest.CallingScreenLab.route) },
+                onNavigateToUiLab = { navController.navigate(NavDest.UiLab.route) },
+                onNavigateToDynamicIsland = { navController.navigate(NavDest.DynamicIsland.route) }
+            )
+        }
+        composable(NavDest.DialPadLab.route) {
+            DialPadLabScreen(
+                vm = vm,
+                onBack = { navController.popBackStack() }
+            )
+        }
+        composable(NavDest.CallingScreenLab.route) {
+            CallingScreenLabScreen(
+                vm = vm,
+                onBack = { navController.popBackStack() }
+            )
+        }
+        composable(NavDest.UiLab.route) {
+            UiLabScreen(
+                vm = vm,
+                onBack = { navController.popBackStack() },
+                onNavigateToThemeGallery = { navController.navigate(NavDest.ThemeSettings.route) }
             )
         }
         composable(NavDest.Accounts.route) { 
