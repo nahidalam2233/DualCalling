@@ -1,0 +1,205 @@
+package com.ipdial.service
+
+import com.ipdial.data.model.PreferredCodec
+import com.ipdial.data.model.RegStatus
+import com.ipdial.data.model.SipAccount
+import com.ipdial.data.model.Transport
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SipRegistrationPolicyTest {
+
+    @Test
+    fun extractSipStatusCode_parsesSwigEnumErrorFallback() {
+        val code = SipRegistrationPolicy.extractSipStatusCode(
+            rawEnumValue = null,
+            exceptionMessage = "No enum class org.pjsip.pjsua2.pjsip_status_code with value 502"
+        )
+        assertEquals(502, code)
+    }
+
+    @Test
+    fun classifyRegistrationOutcome_flagsTransportErrorsInsteadOfStuckRegistering() {
+        assertEquals(
+            RegStatus.ERROR,
+            SipRegistrationPolicy.classifyRegistrationOutcome(
+                statusCode = 0,
+                isActive = false,
+                regLastErr = 171060,
+                reason = ""
+            )
+        )
+        assertEquals(
+            RegStatus.ERROR,
+            SipRegistrationPolicy.classifyRegistrationOutcome(
+                statusCode = 0,
+                isActive = false,
+                regLastErr = 0,
+                reason = "Request Timeout"
+            )
+        )
+        assertEquals(
+            RegStatus.REGISTERING,
+            SipRegistrationPolicy.classifyRegistrationOutcome(
+                statusCode = 0,
+                isActive = false,
+                regLastErr = 0,
+                reason = ""
+            )
+        )
+    }
+
+    @Test
+    fun computeRetryDelayMs_growsAndCapsAt30Seconds() {
+        assertEquals(5_000L, SipRegistrationPolicy.computeRetryDelayMs(1))
+        assertEquals(10_000L, SipRegistrationPolicy.computeRetryDelayMs(2))
+        assertEquals(20_000L, SipRegistrationPolicy.computeRetryDelayMs(3))
+        assertEquals(30_000L, SipRegistrationPolicy.computeRetryDelayMs(4))
+        assertEquals(30_000L, SipRegistrationPolicy.computeRetryDelayMs(9))
+    }
+
+    @Test
+    fun isRegisteringStuck_respectsTimeoutThreshold() {
+        assertFalse(SipRegistrationPolicy.isRegisteringStuck(null, 100_000L))
+        assertFalse(SipRegistrationPolicy.isRegisteringStuck(60_000L, 104_999L))
+        assertTrue(SipRegistrationPolicy.isRegisteringStuck(60_000L, 105_000L))
+    }
+
+    @Test
+    fun hasAccountRegistrationConfigChanged_ignoresLabelAndNormalizedBlankAuthUser() {
+        val base = SipAccount(
+            id = "acc-1",
+            label = "Work",
+            username = "1001",
+            authUsername = null,
+            password = "secret",
+            domain = "sip.example.com",
+            transport = Transport.UDP,
+            enabledCodecs = setOf(PreferredCodec.G711A, PreferredCodec.G729)
+        )
+        val sameWithBlankAuth = base.copy(label = "Office", authUsername = "", isDefault = true)
+        assertFalse(SipRegistrationPolicy.hasAccountRegistrationConfigChanged(base, sameWithBlankAuth))
+
+        val changedDomain = base.copy(domain = "sip2.example.com")
+        assertTrue(SipRegistrationPolicy.hasAccountRegistrationConfigChanged(base, changedDomain))
+
+        val changedTransport = base.copy(transport = Transport.TCP)
+        assertTrue(SipRegistrationPolicy.hasAccountRegistrationConfigChanged(base, changedTransport))
+    }
+
+    @Test
+    fun shouldReconnectOnNetworkTransition_detectsIpOrLinkChanges() {
+        assertFalse(
+            SipRegistrationPolicy.shouldReconnectOnNetworkTransition(
+                prevNetworkKey = "100|v=true|t=wifi|a=192.168.1.10",
+                nextNetworkKey = "100|v=true|t=wifi|a=192.168.1.10",
+                isOnline = true,
+                hasUnregisteredOrMissingAccount = false
+            )
+        )
+        assertTrue(
+            SipRegistrationPolicy.shouldReconnectOnNetworkTransition(
+                prevNetworkKey = "100|v=true|t=wifi|a=192.168.1.10",
+                nextNetworkKey = "100|v=true|t=wifi|a=192.168.1.44",
+                isOnline = true,
+                hasUnregisteredOrMissingAccount = false
+            )
+        )
+        assertFalse(
+            SipRegistrationPolicy.shouldReconnectOnNetworkTransition(
+                prevNetworkKey = "100|v=true|t=wifi|a=192.168.1.10",
+                nextNetworkKey = "200|v=true|t=cell|a=10.0.0.2",
+                isOnline = false,
+                hasUnregisteredOrMissingAccount = true
+            )
+        )
+    }
+
+    @Test
+    fun evaluateNetworkTransition_rebuildsTransportsAfterWifiLostGapToSimData() {
+        val wifiSig = "100|t=wifi|a=192.168.1.10|d=192.168.1.1"
+        val simSig = "200|t=cell|a=10.22.33.44|d=10.0.0.1"
+        val action = SipRegistrationPolicy.evaluateNetworkTransition(
+            lastTransportSignature = wifiSig,
+            lastFullKey = null, // wiped when onLost(wifi) went temporarily offline
+            nextTransportSignature = simSig,
+            nextFullKey = "$simSig|v=true",
+            isOnline = true,
+            hasUnregisteredOrMissingAccount = true,
+            hasPendingTransportDirty = true
+        )
+        assertTrue(action.shouldRecover)
+        assertTrue(action.shouldRebuildTransports)
+    }
+
+    @Test
+    fun evaluateNetworkTransition_rebuildsTransportsOnDirectWifiToSimHandover() {
+        val wifiSig = "100|t=wifi|a=192.168.1.10|d=192.168.1.1"
+        val simSig = "200|t=cell|a=192.0.0.4,fe80::1|d=2001:4860:4860::8888"
+        val action = SipRegistrationPolicy.evaluateNetworkTransition(
+            lastTransportSignature = wifiSig,
+            lastFullKey = "$wifiSig|v=true",
+            nextTransportSignature = simSig,
+            nextFullKey = "$simSig|v=false",
+            isOnline = true,
+            hasUnregisteredOrMissingAccount = false,
+            hasPendingTransportDirty = false
+        )
+        assertTrue(action.shouldRecover)
+        assertTrue(action.shouldRebuildTransports)
+    }
+
+    @Test
+    fun evaluateNetworkTransition_respectsValidationFlipOnlyWhenUnregistered() {
+        val simSig = "200|t=cell|a=10.22.33.44|d=10.0.0.1"
+        val steadyAction = SipRegistrationPolicy.evaluateNetworkTransition(
+            lastTransportSignature = simSig,
+            lastFullKey = "$simSig|v=false",
+            nextTransportSignature = simSig,
+            nextFullKey = "$simSig|v=true",
+            isOnline = true,
+            hasUnregisteredOrMissingAccount = false,
+            hasPendingTransportDirty = false
+        )
+        assertFalse(steadyAction.shouldRecover)
+        assertFalse(steadyAction.shouldRebuildTransports)
+
+        val failedWhileUnvalidated = SipRegistrationPolicy.evaluateNetworkTransition(
+            lastTransportSignature = simSig,
+            lastFullKey = "$simSig|v=false",
+            nextTransportSignature = simSig,
+            nextFullKey = "$simSig|v=true",
+            isOnline = true,
+            hasUnregisteredOrMissingAccount = true,
+            hasPendingTransportDirty = false
+        )
+        assertTrue(failedWhileUnvalidated.shouldRecover)
+        assertTrue(failedWhileUnvalidated.shouldRebuildTransports)
+    }
+
+    @Test
+    fun evaluateNetworkTransition_rebuildsAfterOfflineDirtyEvenOnSameSignature() {
+        val simSig = "200|t=cell|a=10.22.33.44|d=10.0.0.1"
+        val action = SipRegistrationPolicy.evaluateNetworkTransition(
+            lastTransportSignature = simSig,
+            lastFullKey = null,
+            nextTransportSignature = simSig,
+            nextFullKey = "$simSig|v=true",
+            isOnline = true,
+            hasUnregisteredOrMissingAccount = false,
+            hasPendingTransportDirty = true
+        )
+        assertTrue(action.shouldRecover)
+        assertTrue(action.shouldRebuildTransports)
+    }
+
+    @Test
+    fun isTransientTransportFailure_flagsNativeErrEvenWhenSipCodeZero() {
+        assertTrue(SipRegistrationPolicy.isTransientTransportFailure(statusCode = 0, regLastErr = 120101))
+        assertTrue(SipRegistrationPolicy.isTransientTransportFailure(statusCode = 503, regLastErr = 0))
+        assertTrue(SipRegistrationPolicy.isTransientTransportFailure(statusCode = 408, regLastErr = 0))
+        assertFalse(SipRegistrationPolicy.isTransientTransportFailure(statusCode = 403, regLastErr = 0))
+    }
+}

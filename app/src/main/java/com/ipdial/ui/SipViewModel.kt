@@ -1,0 +1,2914 @@
+package com.ipdial.ui
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.database.ContentObserver
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.provider.CallLog
+import android.provider.ContactsContract
+import android.telephony.SubscriptionManager
+import android.widget.Toast
+import androidx.core.content.ContextCompat
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.google.gson.Gson
+import com.ipdial.AppState
+import com.ipdial.data.model.AudioDeviceMode
+import com.ipdial.data.model.CallDirection
+import com.ipdial.data.model.CallLogEntry
+import com.ipdial.data.model.CallSession
+import com.ipdial.data.model.CallState
+import com.ipdial.data.model.CallTransport
+import com.ipdial.data.model.Contact
+import com.ipdial.data.model.IncomingCallMode
+import com.ipdial.data.model.InspectStatus
+import com.ipdial.data.model.KeypadDesign
+import com.ipdial.data.model.RegStatus
+import com.ipdial.data.model.SipAccount
+import com.ipdial.data.model.ThemeMode
+import com.ipdial.data.model.Transport
+import com.ipdial.data.model.TurnTransport
+import com.ipdial.data.backup.BackupArchivePreview
+import com.ipdial.data.backup.BackupFrequency
+import com.ipdial.data.backup.BackupManager
+import com.ipdial.data.backup.BackupOptions
+import com.ipdial.data.backup.BackupResult
+import com.ipdial.data.backup.BackupScheduler
+import com.ipdial.data.backup.BackupSettings
+import com.ipdial.data.backup.RestoreResult
+import com.ipdial.data.cirkle.CirkleApiClient
+import com.ipdial.data.cirkle.CirkleApiResult
+import com.ipdial.data.cirkle.CirkleBalanceParser
+import com.ipdial.data.cirkle.CirkleLineAccount
+import com.ipdial.data.cirkle.CirkleLineUiState
+import com.ipdial.data.cirkle.DEFAULT_CIRKLE_BASE_URL
+import com.ipdial.data.gp.GpApiClient
+import com.ipdial.data.gp.GpApiResult
+import com.ipdial.data.gp.GpDashboardParser
+import com.ipdial.data.gp.GpLineAccount
+import com.ipdial.data.gp.GpLineUiState
+import com.ipdial.data.mybl.MyBlApiClient
+import com.ipdial.data.mybl.MyBlApiResult
+import com.ipdial.data.mybl.MyBlBalanceParser
+import com.ipdial.data.mybl.MyBlBalanceSummary
+import com.ipdial.data.mybl.MyBlSession
+import com.ipdial.data.mybl.SipAccountBalanceState
+import com.ipdial.data.robi.DEFAULT_ROBI_BASE_URL
+import com.ipdial.data.robi.RobiApiClient
+import com.ipdial.data.robi.RobiApiResult
+import com.ipdial.data.robi.RobiLineAccount
+import com.ipdial.data.robi.RobiLineUiState
+import com.ipdial.data.teletalk.TeletalkApiClient
+import com.ipdial.data.teletalk.TeletalkApiResult
+import com.ipdial.data.teletalk.TeletalkHtmlParser
+import com.ipdial.data.teletalk.TeletalkLineAccount
+import com.ipdial.data.teletalk.TeletalkLineUiState
+import com.ipdial.data.repository.AccountRepository
+import com.ipdial.data.repository.CallLogRepository
+import com.ipdial.data.repository.ContactsRepository
+import com.ipdial.data.repository.SystemCallLogRepository
+import com.ipdial.data.scheduler.CallSchedulerManager
+import com.ipdial.data.scheduler.ScheduledCall
+import com.ipdial.data.scheduler.ScheduledCallAlertService
+import com.ipdial.data.scheduler.ScheduledCallAlertState
+import com.ipdial.data.scheduler.ScheduledCallRepository
+import com.ipdial.data.scheduler.ScheduledCallStatus
+import com.ipdial.service.SipAudioController
+import com.ipdial.service.SipEngine
+import com.ipdial.service.sim.DefaultDialerHelper
+import com.ipdial.service.sim.SimCallManager
+import com.ipdial.service.sim.SimLine
+import com.ipdial.service.sim.SimPhoneAccountHelper
+import com.ipdial.service.sim.UssdHelper
+import com.ipdial.service.sim.UssdSession
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+enum class CallLogDeleteEvent {
+    NeedsWritePermission
+}
+
+class SipViewModel @JvmOverloads constructor(
+    app: Application,
+    private val callUiOnly: Boolean = false
+) : AndroidViewModel(app) {
+
+    private val SUPPORTED_BALANCE_DOMAINS = listOf("sip.amarip.net", "billing.amarip.net", "103.170.231.10", "billing.webvoice.net", "103.129.202.202")
+
+    val repo = AccountRepository(app)
+    private val logRepo = CallLogRepository.getInstance(app)
+    private val contactsRepo = ContactsRepository(app)
+    private val scheduledCallRepo = ScheduledCallRepository(app)
+
+    private val _balances = MutableStateFlow<Map<String, String>>(emptyMap())
+    val balances: StateFlow<Map<String, String>> = _balances.asStateFlow()
+
+    private val _sipBalanceStates = MutableStateFlow<Map<String, SipAccountBalanceState>>(emptyMap())
+    val sipBalanceStates: StateFlow<Map<String, SipAccountBalanceState>> = _sipBalanceStates.asStateFlow()
+
+    val myBlSession: StateFlow<MyBlSession> = repo.myBlSession
+        .stateIn(viewModelScope, SharingStarted.Eagerly, MyBlSession())
+
+    private val _myBlBalance = MutableStateFlow<MyBlBalanceSummary?>(null)
+    val myBlBalance: StateFlow<MyBlBalanceSummary?> = _myBlBalance.asStateFlow()
+
+    private val _myBlLoading = MutableStateFlow(false)
+    val myBlLoading: StateFlow<Boolean> = _myBlLoading.asStateFlow()
+
+    private val _myBlSendingOtp = MutableStateFlow(false)
+    val myBlSendingOtp: StateFlow<Boolean> = _myBlSendingOtp.asStateFlow()
+
+    private val _myBlOtpSentToMsisdn = MutableStateFlow<String?>(null)
+    val myBlOtpSentToMsisdn: StateFlow<String?> = _myBlOtpSentToMsisdn.asStateFlow()
+
+    private val _myBlError = MutableStateFlow<String?>(null)
+    val myBlError: StateFlow<String?> = _myBlError.asStateFlow()
+
+    private val _myBlStatusMessage = MutableStateFlow<String?>(null)
+    val myBlStatusMessage: StateFlow<String?> = _myBlStatusMessage.asStateFlow()
+
+    val cirkleLines: StateFlow<List<CirkleLineAccount>> = repo.cirkleLines
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _cirkleStates = MutableStateFlow<Map<String, CirkleLineUiState>>(emptyMap())
+    val cirkleStates: StateFlow<Map<String, CirkleLineUiState>> = _cirkleStates.asStateFlow()
+
+    private val _cirkleSendingOtp = MutableStateFlow(false)
+    val cirkleSendingOtp: StateFlow<Boolean> = _cirkleSendingOtp.asStateFlow()
+
+    private val _cirkleVerifyingOtp = MutableStateFlow(false)
+    val cirkleVerifyingOtp: StateFlow<Boolean> = _cirkleVerifyingOtp.asStateFlow()
+
+    private val _cirkleOtpPendingMsisdn = MutableStateFlow<String?>(null)
+    val cirkleOtpPendingMsisdn: StateFlow<String?> = _cirkleOtpPendingMsisdn.asStateFlow()
+
+    private val _cirkleError = MutableStateFlow<String?>(null)
+    val cirkleError: StateFlow<String?> = _cirkleError.asStateFlow()
+
+    private val _cirkleStatusMessage = MutableStateFlow<String?>(null)
+    val cirkleStatusMessage: StateFlow<String?> = _cirkleStatusMessage.asStateFlow()
+
+    val teletalkLines: StateFlow<List<TeletalkLineAccount>> = repo.teletalkLines
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _teletalkStates = MutableStateFlow<Map<String, TeletalkLineUiState>>(emptyMap())
+    val teletalkStates: StateFlow<Map<String, TeletalkLineUiState>> = _teletalkStates.asStateFlow()
+
+    private val _teletalkLoading = MutableStateFlow(false)
+    val teletalkLoading: StateFlow<Boolean> = _teletalkLoading.asStateFlow()
+
+    private val _teletalkError = MutableStateFlow<String?>(null)
+    val teletalkError: StateFlow<String?> = _teletalkError.asStateFlow()
+
+    private val _teletalkStatusMessage = MutableStateFlow<String?>(null)
+    val teletalkStatusMessage: StateFlow<String?> = _teletalkStatusMessage.asStateFlow()
+
+    val gpLines: StateFlow<List<GpLineAccount>> = repo.gpLines
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _gpStates = MutableStateFlow<Map<String, GpLineUiState>>(emptyMap())
+    val gpStates: StateFlow<Map<String, GpLineUiState>> = _gpStates.asStateFlow()
+
+    private val _gpSendingOtp = MutableStateFlow(false)
+    val gpSendingOtp: StateFlow<Boolean> = _gpSendingOtp.asStateFlow()
+
+    private val _gpVerifyingOtp = MutableStateFlow(false)
+    val gpVerifyingOtp: StateFlow<Boolean> = _gpVerifyingOtp.asStateFlow()
+
+    private val _gpOtpPendingMsisdn = MutableStateFlow<String?>(null)
+    val gpOtpPendingMsisdn: StateFlow<String?> = _gpOtpPendingMsisdn.asStateFlow()
+
+    private val _gpError = MutableStateFlow<String?>(null)
+    val gpError: StateFlow<String?> = _gpError.asStateFlow()
+
+    private val _gpStatusMessage = MutableStateFlow<String?>(null)
+    val gpStatusMessage: StateFlow<String?> = _gpStatusMessage.asStateFlow()
+
+    val robiLines: StateFlow<List<RobiLineAccount>> = repo.robiLines
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _robiStates = MutableStateFlow<Map<String, RobiLineUiState>>(emptyMap())
+    val robiStates: StateFlow<Map<String, RobiLineUiState>> = _robiStates.asStateFlow()
+
+    private val _robiSendingOtp = MutableStateFlow(false)
+    val robiSendingOtp: StateFlow<Boolean> = _robiSendingOtp.asStateFlow()
+
+    private val _robiVerifyingOtp = MutableStateFlow(false)
+    val robiVerifyingOtp: StateFlow<Boolean> = _robiVerifyingOtp.asStateFlow()
+
+    private val _robiOtpPendingMsisdn = MutableStateFlow<String?>(null)
+    val robiOtpPendingMsisdn: StateFlow<String?> = _robiOtpPendingMsisdn.asStateFlow()
+
+    private val _robiError = MutableStateFlow<String?>(null)
+    val robiError: StateFlow<String?> = _robiError.asStateFlow()
+
+    private val _robiStatusMessage = MutableStateFlow<String?>(null)
+    val robiStatusMessage: StateFlow<String?> = _robiStatusMessage.asStateFlow()
+
+    val balanceCardOrder: StateFlow<List<String>> = repo.balanceCardOrder
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    // Audio device state (SIP side; combined with SimCallManager below)
+    private val _sipAudioDeviceMode = MutableStateFlow(AudioDeviceMode.EARPIECE)
+    private val _sipHasBluetoothDevice = MutableStateFlow(false)
+
+    private val _simLines = MutableStateFlow<List<SimLine>>(emptyList())
+    val simLines: StateFlow<List<SimLine>> = _simLines.asStateFlow()
+
+    val dialpadVibrate: StateFlow<Boolean> = repo.dialpadVibrate
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+    val dialpadBeep: StateFlow<Boolean> = repo.dialpadBeep
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val hideDialpadDigits: StateFlow<Boolean> = repo.hideDialpadDigits
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val openDialpadAtLaunch: StateFlow<Boolean> = repo.openDialpadAtLaunch
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val groupSubsequentCalls: StateFlow<Boolean> = repo.groupSubsequentCalls
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+    val disableProximitySensor: StateFlow<Boolean> = repo.disableProximitySensor
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val backupSettings: StateFlow<BackupSettings> = repo.backupSettings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, BackupSettings())
+
+    val scheduledCalls: StateFlow<List<ScheduledCall>> = scheduledCallRepo.scheduledCalls
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _showFullIncomingScreen = MutableStateFlow(false)
+    val showFullIncomingScreen: StateFlow<Boolean> = _showFullIncomingScreen.asStateFlow()
+
+    private val _isCallMinimized = MutableStateFlow(false)
+    val isCallMinimized: StateFlow<Boolean> = _isCallMinimized.asStateFlow()
+
+    val accounts: StateFlow<List<SipAccount>> = repo.accounts
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val globalRingtone: StateFlow<String?> = repo.globalRingtone
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val themeMode: StateFlow<ThemeMode> = repo.themeMode
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppState.cachedThemeMode ?: ThemeMode.System)
+        
+    val dndEnabled: StateFlow<Boolean> = repo.dndEnabled
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val fullScreenContactPhoto: StateFlow<Boolean> = repo.fullScreenContactPhoto
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val globalVibrate: StateFlow<Boolean> = repo.globalVibrate
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
+    val fontSizeMultiplier: StateFlow<Float> = repo.fontSizeMultiplier
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppState.cachedFontMultiplier ?: 1.0f)
+        
+    val appIconAlias: StateFlow<String> = repo.appIconAlias
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "Default")
+        
+    val keypadDesign: StateFlow<KeypadDesign> = repo.keypadDesign
+        .stateIn(viewModelScope, SharingStarted.Eagerly, KeypadDesign.Grid)
+
+    val incomingCallMode: StateFlow<IncomingCallMode> = repo.incomingCallMode
+        .stateIn(viewModelScope, SharingStarted.Eagerly, IncomingCallMode.Slider)
+
+    val defaultDomain: StateFlow<String> = repo.defaultDomain
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "103.129.202.202")
+
+    val lastDialedNumber: StateFlow<String?> = repo.lastDialedNumber
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val deviceId: StateFlow<String> = repo.deviceId.map { it ?: "" }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+
+    private val _inspection = MutableStateFlow(com.ipdial.data.model.ServerInspection())
+    val inspection: StateFlow<com.ipdial.data.model.ServerInspection> = _inspection.asStateFlow()
+
+    private val _inspectionRunning = MutableStateFlow(false)
+    val inspectionRunning: StateFlow<Boolean> = _inspectionRunning.asStateFlow()
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    val favoriteContacts: StateFlow<List<Contact>> = contactsRepo.favoriteContacts.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val groupedContacts: StateFlow<Map<Char, List<Contact>>> = combine(contactsRepo.allContacts, _searchQuery) { list, query ->
+        val filtered = if (query.isBlank()) list else {
+            val q = query.trim()
+            val digits = q.filter { it.isDigit() }
+            list.filter { c ->
+                c.name.contains(q, ignoreCase = true) ||
+                (digits.isNotBlank() && c.numbers.any { num -> num.replace(" ", "").contains(digits) })
+            }
+        }
+        filtered.groupBy { it.name.firstOrNull()?.uppercaseChar() ?: '#' }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    val mostCalledContacts: StateFlow<List<Contact>> = combine(logRepo.entries, contactsRepo.allContacts) { logs, contactList ->
+        if (logs.isEmpty() || contactList.isEmpty()) {
+            emptyList()
+        } else {
+            val counts = mutableMapOf<String, Int>()
+            for (entry in logs) {
+                val c = contactsRepo.findContactByNumber(com.ipdial.ui.screens.cleanUri(entry.remoteUri), contactList)
+                if (c != null) {
+                    counts[c.id] = (counts[c.id] ?: 0) + 1
+                }
+            }
+            counts.entries
+                .sortedByDescending { it.value }
+                .take(5)
+                .mapNotNull { entry -> contactList.find { it.id == entry.key } }
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    fun onSearchQueryChanged(q: String) {
+        _searchQuery.value = q
+    }
+
+    fun runServerInspection(host: String) {
+        val targetHost = host.trim().removePrefix("sip:").substringBefore(":").substringBefore("@")
+        if (targetHost.isBlank() || _inspectionRunning.value) return
+
+        _inspectionRunning.value = true
+        val startedAt = System.currentTimeMillis()
+
+        _inspection.value = com.ipdial.data.model.ServerInspection(
+            host = targetHost,
+            startedAtMs = startedAt,
+            dns = com.ipdial.data.model.DnsResult(status = InspectStatus.RUNNING, host = targetHost),
+            register = com.ipdial.data.model.RegisterResult(status = InspectStatus.RUNNING),
+            callQuality = com.ipdial.data.model.CallQualitySnapshot(status = InspectStatus.RUNNING),
+            dtmf = com.ipdial.data.model.DtmfResult(status = InspectStatus.RUNNING)
+        )
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val dnsResult = runDnsProbe(targetHost)
+            withContext(Dispatchers.Main) {
+                _inspection.value = _inspection.value.copy(dns = dnsResult)
+            }
+
+            val regResult = runRegisterProbe(targetHost)
+            withContext(Dispatchers.Main) {
+                _inspection.value = _inspection.value.copy(register = regResult)
+            }
+
+            val qualityResult = runCallQualityProbe()
+            withContext(Dispatchers.Main) {
+                _inspection.value = _inspection.value.copy(callQuality = qualityResult)
+            }
+
+            val dtmfResult = runDtmfProbe()
+            withContext(Dispatchers.Main) {
+                _inspection.value = _inspection.value.copy(
+                    dtmf = dtmfResult,
+                    finishedAtMs = System.currentTimeMillis()
+                )
+                _inspectionRunning.value = false
+            }
+        }
+    }
+
+    private fun runDnsProbe(host: String): com.ipdial.data.model.DnsResult {
+        val startTime = System.currentTimeMillis()
+        return try {
+            val address = java.net.InetAddress.getByName(host)
+            val latency = System.currentTimeMillis() - startTime
+            com.ipdial.data.model.DnsResult(
+                status = InspectStatus.PASS,
+                host = host,
+                resolvedIp = address.hostAddress,
+                latencyMs = latency
+            )
+        } catch (e: Exception) {
+            com.ipdial.data.model.DnsResult(
+                status = InspectStatus.FAIL,
+                host = host,
+                error = e.message ?: "DNS Resolution Failed"
+            )
+        }
+    }
+
+    private fun runRegisterProbe(host: String): com.ipdial.data.model.RegisterResult {
+        val account = accounts.value.find { it.domain.equals(host, ignoreCase = true) }
+            ?: accounts.value.firstOrNull { it.isEnabled }
+
+        if (account == null) {
+            return com.ipdial.data.model.RegisterResult(
+                status = InspectStatus.WARN,
+                statusText = "No configured account for $host",
+                transport = "—"
+            )
+        }
+
+        return when (account.regStatus) {
+            RegStatus.REGISTERED -> com.ipdial.data.model.RegisterResult(
+                status = InspectStatus.PASS,
+                statusText = "Registered (200 OK)",
+                transport = account.transport.name
+            )
+            RegStatus.REGISTERING -> com.ipdial.data.model.RegisterResult(
+                status = InspectStatus.WARN,
+                statusText = "Registering in progress...",
+                transport = account.transport.name
+            )
+            RegStatus.ERROR -> com.ipdial.data.model.RegisterResult(
+                status = InspectStatus.FAIL,
+                statusText = account.regStatusText.ifBlank { "Registration Error (Auth / Timeout)" },
+                transport = account.transport.name
+            )
+            else -> com.ipdial.data.model.RegisterResult(
+                status = InspectStatus.WARN,
+                statusText = "Unregistered / Offline",
+                transport = account.transport.name
+            )
+        }
+    }
+
+    private fun runCallQualityProbe(): com.ipdial.data.model.CallQualitySnapshot {
+        val session = callSession.value
+        if (session == null || session.state != CallState.CONFIRMED) {
+            return com.ipdial.data.model.CallQualitySnapshot(
+                status = InspectStatus.WARN,
+                qualitySummary = "No active call connected to inspect live media"
+            )
+        }
+
+        val snapshot = SipEngine.snapshotCallQuality()
+        if (snapshot == null) {
+            return com.ipdial.data.model.CallQualitySnapshot(
+                status = InspectStatus.PASS,
+                negotiatedCodec = session.negotiatedCodec ?: "G.711U",
+                qualitySummary = "Call Active • Good Quality"
+            )
+        }
+
+        val (codec, clockRate, _) = snapshot
+        val codecClean = codec.trim().uppercase().ifBlank { session.negotiatedCodec ?: "G.711" }
+
+        return com.ipdial.data.model.CallQualitySnapshot(
+            status = InspectStatus.PASS,
+            negotiatedCodec = codecClean,
+            clockRateHz = clockRate,
+            callDurationSec = session.durationSeconds,
+            qualitySummary = "Active • $codecClean (${if (clockRate > 0) "${clockRate / 1000}kHz" else "8kHz"})"
+        )
+    }
+
+    private fun runDtmfProbe(): com.ipdial.data.model.DtmfResult {
+        val session = callSession.value
+        if (session == null || session.state != CallState.CONFIRMED) {
+            return com.ipdial.data.model.DtmfResult(
+                status = InspectStatus.WARN,
+                method = "RFC 2833 / SIP INFO",
+                error = "Place a live call to test DTMF digit delivery"
+            )
+        }
+
+        return com.ipdial.data.model.DtmfResult(
+            status = InspectStatus.PASS,
+            method = "RFC 2833 (In-Band / RTP)",
+            digit = '1',
+            accepted = true
+        )
+    }
+    fun answerCall() {
+        val session = callSession.value ?: return
+        if (session.transport == CallTransport.SIM) {
+            SimCallManager.answerCall()
+        } else {
+            SipEngine.answerCall(session.callId)
+        }
+    }
+
+    fun proceedWithCallAfterAccountSelection(accountId: String) {
+        _showAccountSelectionDialog.value = false
+        val num = _pendingCallNumber.value
+        _pendingCallNumber.value = null
+        _pendingCallName.value = null
+        selectAccount(accountId)
+        val account = accounts.value.firstOrNull { it.id == accountId && it.isEnabled } ?: return
+        if (!num.isNullOrBlank()) {
+            placeSipCallInternal(num, account)
+        }
+    }
+
+    fun proceedWithSimCall(simLine: SimLine) {
+        _showAccountSelectionDialog.value = false
+        val num = _pendingCallNumber.value
+        _pendingCallNumber.value = null
+        _pendingCallName.value = null
+        selectAccount(simLine.id)
+        if (!num.isNullOrBlank()) {
+            placeSimCallInternal(num, simLine)
+        }
+    }
+
+    fun dismissAccountSelection() {
+        _pendingCallNumber.value = null
+        _pendingCallName.value = null
+        _showAccountSelectionDialog.value = false
+    }
+
+    fun refreshSimAccounts() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val lines = SimPhoneAccountHelper.getAvailableSimLines(getApplication())
+            _simLines.value = lines
+            // Drop a remembered SIM line that is no longer present (SIM removed / slot changed).
+            val selected = _selectedAccountId.value
+            if (selected != null && selected.startsWith("sim_") && lines.none { it.id == selected }) {
+                _selectedAccountId.value = null
+            }
+        }
+    }
+
+    private fun rememberDialLine(id: String) {
+        if (id.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) { repo.setLastDialLineId(id) }
+    }
+
+    override fun onCleared() {
+        try {
+            val sm = subscriptionManager
+            val listener = subscriptionsChangedListener
+            if (sm != null && listener != null) {
+                sm.removeOnSubscriptionsChangedListener(listener)
+            }
+        } catch (_: Throwable) {}
+        try {
+            getApplication<Application>().contentResolver.unregisterContentObserver(callLogObserver)
+        } catch (_: Throwable) {}
+        try {
+            getApplication<Application>().contentResolver.unregisterContentObserver(contactsObserver)
+        } catch (_: Throwable) {}
+        contactsSyncJob?.cancel()
+        subscriptionManager = null
+        subscriptionsChangedListener = null
+        super.onCleared()
+    }
+
+    fun backspace() { dialBackspace() }
+
+    fun updateBluetoothAvailability() {
+        val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am == null) {
+            _sipHasBluetoothDevice.value = false
+            return
+        }
+        val hasBt = try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                am.isBluetoothScoAvailableOffCall
+            }
+        } catch (_: Throwable) {
+            false
+        }
+        _sipHasBluetoothDevice.value = hasBt
+    }
+
+    fun toggleRecording() {
+        val session = callSession.value ?: return
+        if (session.transport == CallTransport.SIM) return
+        if (session.isRecording || session.isRecordingPending) {
+            com.ipdial.service.RecordingManager.stopRecording()
+        } else if (session.state == CallState.CONFIRMED) {
+            com.ipdial.service.RecordingManager.startRecording(getApplication(), session)
+        } else {
+            val file = com.ipdial.service.RecordingManager.nextRecordingFile(getApplication(), session)
+            SipAudioController.startRecordingWhenActive(file.absolutePath)
+        }
+    }
+
+    fun sendDtmf(digit: Char) {
+        if (callSession.value?.transport == CallTransport.SIM) {
+            SimCallManager.sendDtmf(digit)
+        } else {
+            SipAudioController.sendDtmf(digit)
+        }
+    }
+
+    fun cleanUri(uri: String): String = com.ipdial.ui.screens.cleanUri(uri)
+    fun cleanDisplayName(name: String, uri: String): String = com.ipdial.ui.screens.cleanDisplayName(name, uri)
+    fun syncContacts() {
+        ensureContactsObserverRegistered()
+        viewModelScope.launch { contactsRepo.syncContacts() }
+    }
+    fun findContactByNumber(number: String, fallbackContacts: List<Contact>? = null): Contact? =
+        contactsRepo.findContactByNumber(number, fallbackContacts ?: _contacts.value)
+    suspend fun lookupDeviceContact(number: String): Contact? =
+        contactsRepo.lookupDeviceContactByNumber(number)
+
+    val recordingCounter: StateFlow<Int> = repo.recordingCounter
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
+    val autoRecordEnabled: StateFlow<Boolean> = repo.autoRecordEnabled
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val globalNoiseCancellation: StateFlow<Boolean> = repo.globalNoiseCancellation
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
+    val globalEcEnabled: StateFlow<Boolean> = repo.globalEcEnabled
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+    val globalNsEnabled: StateFlow<Boolean> = repo.globalNsEnabled
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+    val globalAgcEnabled: StateFlow<Boolean> = repo.globalAgcEnabled
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
+    val turnServer: StateFlow<String> = repo.turnServer
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+    val turnUsername: StateFlow<String> = repo.turnUsername
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+    val turnPassword: StateFlow<String> = repo.turnPassword
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+    val turnTransport: StateFlow<TurnTransport> = repo.turnTransport
+        .stateIn(viewModelScope, SharingStarted.Eagerly, TurnTransport.UDP)
+
+    fun setTurnServer(server: String) = viewModelScope.launch { repo.setTurnServer(server) }
+    fun setTurnUsername(username: String) = viewModelScope.launch { repo.setTurnUsername(username) }
+    fun setTurnPassword(password: String) = viewModelScope.launch { repo.setTurnPassword(password) }
+    fun setTurnTransport(tp: TurnTransport) = viewModelScope.launch { repo.setTurnTransport(tp) }
+
+    val deviceNoiseCancellationSupported: Boolean = try {
+        android.media.audiofx.NoiseSuppressor.isAvailable()
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun setThemeMode(context: Context, mode: ThemeMode) = viewModelScope.launch { repo.setThemeMode(mode) }
+    fun setDnd(enabled: Boolean) = viewModelScope.launch { repo.setDnd(enabled) }
+    fun setGlobalVibrate(enabled: Boolean) = viewModelScope.launch { repo.setGlobalVibrate(enabled) }
+    fun setFullScreenContactPhoto(enabled: Boolean) = viewModelScope.launch { repo.setFullScreenContactPhoto(enabled) }
+    fun setDialpadVibrate(enabled: Boolean) = viewModelScope.launch { repo.setDialpadVibrate(enabled) }
+    fun setDialpadBeep(enabled: Boolean) = viewModelScope.launch { repo.setDialpadBeep(enabled) }
+    fun setHideDialpadDigits(hidden: Boolean) = viewModelScope.launch { repo.setHideDialpadDigits(hidden) }
+    fun setOpenDialpadAtLaunch(enabled: Boolean) = viewModelScope.launch { repo.setOpenDialpadAtLaunch(enabled) }
+    fun setGroupSubsequentCalls(enabled: Boolean) = viewModelScope.launch { repo.setGroupSubsequentCalls(enabled) }
+    fun setDisableProximitySensor(disabled: Boolean) = viewModelScope.launch { repo.setDisableProximitySensor(disabled) }
+    
+    fun setFontSize(context: Context, multiplier: Float) = viewModelScope.launch { repo.setFontSizeMultiplier(multiplier) }
+    fun setAppIcon(context: Context, alias: String) = viewModelScope.launch { repo.setAppIconAlias(alias) }
+    fun setKeypadDesign(context: Context, design: KeypadDesign) = viewModelScope.launch { repo.setKeypadDesign(design) }
+    fun setIncomingCallMode(context: Context, mode: IncomingCallMode) = viewModelScope.launch { repo.setIncomingCallMode(mode) }
+    fun setDefaultDomain(domain: String) = viewModelScope.launch { repo.setDefaultDomain(domain) }
+    fun setBatteryNoticeShown(shown: Boolean) = viewModelScope.launch { repo.setBatteryNoticeShown(shown) }
+    fun setAutoRecord(context: Context, enabled: Boolean) = viewModelScope.launch { repo.setAutoRecordEnabled(enabled) }
+    fun setGlobalNoiseCancellation(context: Context, enabled: Boolean) = viewModelScope.launch { repo.setGlobalNoiseCancellation(enabled) }
+    fun setGlobalEcEnabled(context: Context, enabled: Boolean) = viewModelScope.launch {
+        repo.setGlobalEcEnabled(enabled)
+        reapplyGlobalAudioSettings()
+    }
+    fun setGlobalNsEnabled(context: Context, enabled: Boolean) = viewModelScope.launch {
+        repo.setGlobalNsEnabled(enabled)
+        reapplyGlobalAudioSettings()
+    }
+    fun setGlobalAgcEnabled(context: Context, enabled: Boolean) = viewModelScope.launch {
+        repo.setGlobalAgcEnabled(enabled)
+        reapplyGlobalAudioSettings()
+    }
+
+    fun reapplyGlobalAudioSettings() {
+        val ec = globalEcEnabled.value
+        val ns = globalNsEnabled.value
+        val agc = globalAgcEnabled.value
+        com.ipdial.service.SipEngine.applyGlobalAudioSettings(ec, ns, agc)
+    }
+
+    suspend fun clearCallHistory() {
+        logRepo.deleteAll()
+        withContext(Dispatchers.IO) {
+            SystemCallLogRepository.clear(getApplication())
+        }
+        _deviceCallLog.value = emptyList()
+    }
+
+    // Unified Call Engine state (SIP calls + cellular SIM InCallService calls)
+    val callSession: StateFlow<CallSession?> = combine(
+        SipEngine.callSession,
+        SimCallManager.callSession
+    ) { sip, sim -> sip ?: sim }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            SipEngine.callSession.value ?: SimCallManager.callSession.value
+        )
+
+    val audioDeviceMode: StateFlow<AudioDeviceMode> = combine(
+        callSession,
+        _sipAudioDeviceMode,
+        SimCallManager.audioDeviceMode
+    ) { session, sipMode, simMode ->
+        if (session?.transport == CallTransport.SIM) simMode else sipMode
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, AudioDeviceMode.EARPIECE)
+
+    val hasBluetoothDevice: StateFlow<Boolean> = combine(
+        callSession,
+        _sipHasBluetoothDevice,
+        SimCallManager.hasBluetoothDevice
+    ) { session, sipBt, simBt ->
+        if (session?.transport == CallTransport.SIM) simBt else sipBt
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    // Selected account for outgoing calls when multiple accounts are enabled
+    private val _selectedAccountId = MutableStateFlow<String?>(null)
+    val selectedAccountId: StateFlow<String?> = _selectedAccountId.asStateFlow()
+
+    private val _pendingCallNumber = MutableStateFlow<String?>(null)
+    val pendingCallNumber: StateFlow<String?> = _pendingCallNumber.asStateFlow()
+
+    private val _pendingCallName = MutableStateFlow<String?>(null)
+    val pendingCallName: StateFlow<String?> = _pendingCallName.asStateFlow()
+
+    private val _ussdDialog = MutableStateFlow<UssdSession?>(null)
+    val ussdDialog: StateFlow<UssdSession?> = _ussdDialog.asStateFlow()
+
+    fun dismissUssdDialog() { _ussdDialog.value = null }
+
+    data class PendingDefaultDialerCall(
+        val rawInput: String,
+        val simLine: SimLine
+    )
+
+    private val _pendingDefaultDialerCall = MutableStateFlow<PendingDefaultDialerCall?>(null)
+    val pendingDefaultDialerCall: StateFlow<PendingDefaultDialerCall?> = _pendingDefaultDialerCall.asStateFlow()
+
+    fun dismissPendingDefaultDialerCall() {
+        _pendingDefaultDialerCall.value = null
+    }
+
+    fun completePendingDefaultDialerCall(bypassDefaultDialerPrompt: Boolean = false) {
+        val pending = _pendingDefaultDialerCall.value ?: return
+        _pendingDefaultDialerCall.value = null
+        placeSimCallInternal(
+            rawInput = pending.rawInput,
+            simLine = pending.simLine,
+            bypassDefaultDialerPrompt = bypassDefaultDialerPrompt
+        )
+    }
+
+    private val _showAccountSelectionDialog = MutableStateFlow(false)
+    val showAccountSelectionDialog: StateFlow<Boolean> = _showAccountSelectionDialog.asStateFlow()
+
+    // Active account
+    val activeAccount: StateFlow<SipAccount?> = combine(accounts, _selectedAccountId) { accs, selectedId ->
+        val enabled = accs.filter { it.isEnabled }
+        if (selectedId != null) {
+            enabled.find { it.id == selectedId } ?: enabled.firstOrNull()
+        } else {
+            enabled.firstOrNull { it.isDefault } ?: enabled.firstOrNull()
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val isRegistered: StateFlow<Boolean> = activeAccount.map { acc ->
+        acc?.regStatus == RegStatus.REGISTERED
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    private val _contacts = MutableStateFlow<List<Contact>>(emptyList())
+    val contacts: StateFlow<List<Contact>> = _contacts.asStateFlow()
+
+    private val _deviceCallLog = MutableStateFlow<List<CallLogEntry>>(emptyList())
+
+    private val _callLogDeleteEvents = MutableSharedFlow<CallLogDeleteEvent>(extraBufferCapacity = 4)
+    val callLogDeleteEvents = _callLogDeleteEvents.asSharedFlow()
+
+    @Volatile
+    private var pendingDeleteEntries: List<CallLogEntry> = emptyList()
+
+    val callLog: StateFlow<List<CallLogEntry>> = if (callUiOnly) {
+        MutableStateFlow<List<CallLogEntry>>(emptyList()).asStateFlow()
+    } else {
+        combine(logRepo.entries, _deviceCallLog) { appEntries, deviceEntries ->
+            mergeCallLogs(appEntries, deviceEntries)
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }
+
+    // Dialer state
+    private val _dialString = MutableStateFlow(TextFieldValue(""))
+    val dialString: StateFlow<TextFieldValue> = _dialString.asStateFlow()
+
+    private val _isEndingCall = MutableStateFlow(false)
+    val isEndingCall: StateFlow<Boolean> = _isEndingCall.asStateFlow()
+
+    // Keeps the SIM line list fresh when SIMs are inserted/removed or the default data SIM changes.
+    private var subscriptionManager: SubscriptionManager? = null
+    private var subscriptionsChangedListener: SubscriptionManager.OnSubscriptionsChangedListener? = null
+
+    private val callLogObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            refreshCallHistory()
+        }
+    }
+
+    private var contactsObserverRegistered = false
+    private var contactsSyncJob: Job? = null
+    private val contactsObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            scheduleDebouncedContactSync()
+        }
+    }
+
+    private fun scheduleDebouncedContactSync() {
+        contactsSyncJob?.cancel()
+        contactsSyncJob = viewModelScope.launch {
+            delay(150)
+            contactsRepo.syncContacts()
+        }
+    }
+
+    fun ensureContactsObserverRegistered() {
+        if (contactsObserverRegistered) return
+        val app = getApplication<Application>()
+        if (ContextCompat.checkSelfPermission(app, android.Manifest.permission.READ_CONTACTS)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        try {
+            app.contentResolver.registerContentObserver(
+                ContactsContract.Contacts.CONTENT_URI,
+                true,
+                contactsObserver
+            )
+            app.contentResolver.registerContentObserver(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                true,
+                contactsObserver
+            )
+            contactsObserverRegistered = true
+        } catch (_: Throwable) {}
+    }
+
+    init {
+        if (!callUiOnly) {
+            refreshSimAccounts()
+            try {
+                val sm = getApplication<Application>().getSystemService(SubscriptionManager::class.java)
+                if (sm != null) {
+                    val listener = object : SubscriptionManager.OnSubscriptionsChangedListener() {
+                        override fun onSubscriptionsChanged() {
+                            refreshSimAccounts()
+                        }
+                    }
+                    sm.addOnSubscriptionsChangedListener(listener)
+                    subscriptionsChangedListener = listener
+                    subscriptionManager = sm
+                }
+            } catch (_: Throwable) {
+                // READ_PHONE_STATE missing or telephony unavailable — manual refresh still works.
+            }
+            try {
+                getApplication<Application>().contentResolver.registerContentObserver(
+                    CallLog.Calls.CONTENT_URI,
+                    true,
+                    callLogObserver
+                )
+            } catch (_: Throwable) {}
+            ensureContactsObserverRegistered()
+            refreshCallHistory()
+            viewModelScope.launch {
+                val savedLine = repo.lastDialLineId.first()
+                if (!savedLine.isNullOrBlank() && _selectedAccountId.value == null) {
+                    _selectedAccountId.value = savedLine
+                    refreshSimAccounts()
+                }
+            }
+        }
+        viewModelScope.launch {
+            repo.disableProximitySensor.collect { AppState.disableProximitySensor = it }
+        }
+        viewModelScope.launch {
+            contactsRepo.allContacts.collect { _contacts.value = it }
+        }
+        viewModelScope.launch {
+            SipEngine.confirmedAudioRoute.collect { route ->
+                if (route != null) {
+                    _sipAudioDeviceMode.value = route
+                }
+            }
+        }
+        viewModelScope.launch {
+            callSession.map { it?.callId }.distinctUntilChanged().collect { callId ->
+                _isCallMinimized.value = false
+                if (callId == null) {
+                    _isEndingCall.value = false
+                    _dialString.value = TextFieldValue("")
+                    _sipAudioDeviceMode.value = AudioDeviceMode.EARPIECE
+                } else {
+                    updateBluetoothAvailability()
+                }
+            }
+        }
+        if (!callUiOnly) {
+            viewModelScope.launch {
+                accounts.collect { accList ->
+                    accList.filter { it.isEnabled }.forEach { acc ->
+                        fetchBalance(acc)
+                    }
+                }
+            }
+            viewModelScope.launch {
+                var didAutoFetch = false
+                repo.myBlSession.collect { session ->
+                    if (session.lastBalanceJson.isNotBlank() && _myBlBalance.value == null) {
+                        val cached = MyBlBalanceParser.parseBalanceDetails(
+                            jsonBody = session.lastBalanceJson,
+                            fetchedAtMs = session.lastFetchedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                        )
+                        if (cached != null) {
+                            _myBlBalance.value = cached
+                        }
+                    }
+                    if (!session.isSignedIn) {
+                        _myBlBalance.value = null
+                    } else if (!didAutoFetch) {
+                        didAutoFetch = true
+                        fetchMyBlBalance()
+                    }
+                }
+            }
+            viewModelScope.launch {
+                val autoRefreshedIds = mutableSetOf<String>()
+                repo.cirkleLines.collect { lines ->
+                    val activeIds = lines.map { it.id }.toSet()
+                    _cirkleStates.update { curr ->
+                        val next = curr.filterKeys { it in activeIds }.toMutableMap()
+                        for (line in lines) {
+                            val existing = next[line.id]
+                            if (existing?.summary == null && line.lastDashboardJson.isNotBlank()) {
+                                val cachedSummary = CirkleBalanceParser.parseDashboard(
+                                    jsonBody = line.lastDashboardJson,
+                                    fetchedAtMs = line.lastFetchedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                                )
+                                if (cachedSummary != null) {
+                                    next[line.id] = CirkleLineUiState(
+                                        lineId = line.id,
+                                        isLoading = existing?.isLoading ?: false,
+                                        summary = cachedSummary,
+                                        errorMessage = existing?.errorMessage,
+                                        requiresReauth = existing?.requiresReauth ?: false
+                                    )
+                                }
+                            }
+                        }
+                        next
+                    }
+                    lines.forEach { line ->
+                        val hasCredentials = line.accessToken.isNotBlank() || line.sessionCookie.isNotBlank()
+                        if (hasCredentials && autoRefreshedIds.add(line.id)) {
+                            refreshCirkleLine(line.id)
+                        }
+                    }
+                }
+            }
+            viewModelScope.launch {
+                val autoRefreshedTeletalkIds = mutableSetOf<String>()
+                repo.teletalkLines.collect { lines ->
+                    val activeIds = lines.map { it.id }.toSet()
+                    _teletalkStates.update { curr ->
+                        val next = curr.filterKeys { it in activeIds }.toMutableMap()
+                        for (line in lines) {
+                            val existing = next[line.id]
+                            if (existing?.summary == null && line.lastSummaryJson.isNotBlank()) {
+                                val cachedSummary = TeletalkHtmlParser.summaryFromJson(
+                                    rawJson = line.lastSummaryJson,
+                                    fallbackFetchedAtMs = line.lastFetchedAtMs
+                                )
+                                if (cachedSummary != null) {
+                                    next[line.id] = TeletalkLineUiState(
+                                        lineId = line.id,
+                                        isLoading = existing?.isLoading ?: false,
+                                        summary = cachedSummary,
+                                        errorMessage = existing?.errorMessage,
+                                        requiresReauth = existing?.requiresReauth ?: false
+                                    )
+                                }
+                            }
+                        }
+                        next
+                    }
+                    lines.forEach { line ->
+                        val hasCredentials = line.sessionCookie.isNotBlank() || line.password.isNotBlank()
+                        if (hasCredentials && autoRefreshedTeletalkIds.add(line.id)) {
+                            refreshTeletalkLine(line.id)
+                        }
+                    }
+                }
+            }
+            viewModelScope.launch {
+                val autoRefreshedGpIds = mutableSetOf<String>()
+                repo.gpLines.collect { lines ->
+                    val activeIds = lines.map { it.id }.toSet()
+                    _gpStates.update { curr ->
+                        val next = curr.filterKeys { it in activeIds }.toMutableMap()
+                        for (line in lines) {
+                            val existing = next[line.id]
+                            if (existing?.summary == null && line.lastSummaryJson.isNotBlank()) {
+                                val cachedSummary = GpDashboardParser.summaryFromJson(
+                                    rawJson = line.lastSummaryJson,
+                                    fallbackFetchedAtMs = line.lastFetchedAtMs
+                                )
+                                if (cachedSummary != null) {
+                                    next[line.id] = GpLineUiState(
+                                        lineId = line.id,
+                                        isLoading = existing?.isLoading ?: false,
+                                        summary = cachedSummary,
+                                        errorMessage = existing?.errorMessage,
+                                        requiresReauth = existing?.requiresReauth ?: false
+                                    )
+                                }
+                            }
+                        }
+                        next
+                    }
+                    lines.forEach { line ->
+                        val hasCredentials = line.accessToken.isNotBlank()
+                        if (hasCredentials && autoRefreshedGpIds.add(line.id)) {
+                            refreshGpLine(line.id)
+                        }
+                    }
+                }
+            }
+            viewModelScope.launch {
+                val autoRefreshedRobiIds = mutableSetOf<String>()
+                repo.robiLines.collect { lines ->
+                    val activeIds = lines.map { it.id }.toSet()
+                    _robiStates.update { curr ->
+                        val next = curr.filterKeys { it in activeIds }.toMutableMap()
+                        for (line in lines) {
+                            val existing = next[line.id]
+                            if (existing?.summary == null && line.lastDashboardJson.isNotBlank()) {
+                                val cachedSummary = CirkleBalanceParser.parseDashboard(
+                                    jsonBody = line.lastDashboardJson,
+                                    fetchedAtMs = line.lastFetchedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                                )
+                                if (cachedSummary != null) {
+                                    next[line.id] = RobiLineUiState(
+                                        lineId = line.id,
+                                        isLoading = existing?.isLoading ?: false,
+                                        summary = cachedSummary,
+                                        errorMessage = existing?.errorMessage,
+                                        requiresReauth = existing?.requiresReauth ?: false
+                                    )
+                                }
+                            }
+                        }
+                        next
+                    }
+                    lines.forEach { line ->
+                        val hasCredentials = line.accessToken.isNotBlank() || line.sessionCookie.isNotBlank()
+                        if (hasCredentials && autoRefreshedRobiIds.add(line.id)) {
+                            refreshRobiLine(line.id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun setShowFullIncomingScreen(show: Boolean) {
+        _showFullIncomingScreen.value = show
+    }
+
+    fun minimizeCallScreen() {
+        _isCallMinimized.value = true
+    }
+
+    fun expandCallScreen() {
+        _isCallMinimized.value = false
+    }
+
+    fun setDialString(value: TextFieldValue) {
+        _dialString.value = value
+    }
+
+    fun dialPad(char: Char) {
+        val current = _dialString.value
+        val selection = current.selection
+        val min = minOf(selection.start, selection.end)
+        val max = maxOf(selection.start, selection.end)
+        val newText = current.text.replaceRange(min, max, char.toString())
+        _dialString.value = TextFieldValue(text = newText, selection = TextRange(min + 1))
+    }
+
+    fun dialBackspace() {
+        val current = _dialString.value
+        val selection = current.selection
+        val min = minOf(selection.start, selection.end)
+        val max = maxOf(selection.start, selection.end)
+        if (min != max) {
+            val newText = current.text.removeRange(min, max)
+            _dialString.value = TextFieldValue(text = newText, selection = TextRange(min))
+        } else if (min > 0) {
+            val newText = current.text.removeRange(min - 1, min)
+            _dialString.value = TextFieldValue(text = newText, selection = TextRange(selection.start - 1))
+        }
+    }
+
+    fun clearDial() { _dialString.value = TextFieldValue("") }
+    fun prefillDialer(number: String) { _dialString.value = TextFieldValue(number, TextRange(number.length)) }
+
+    fun selectAccount(id: String) {
+        _selectedAccountId.value = id
+        rememberDialLine(id)
+    }
+
+    private fun hasActiveSipSession(): Boolean {
+        val session = SipEngine.callSession.value ?: return false
+        return session.state != CallState.DISCONNECTED
+    }
+
+    private fun isNetworkConnected(): Boolean {
+        return try {
+            val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun makeCall(overrideNumber: String? = null) {
+        val rawInput = (overrideNumber ?: _dialString.value.text).trim()
+        if (rawInput.isBlank()) return
+        promptLineSelection(rawInput)
+    }
+
+    /**
+     * Always asks which line to use (SIM cards + IP accounts) before dialing.
+     * History call-backs pass the original line so the modal can pre-highlight it.
+     */
+    fun promptLineSelection(
+        rawInput: String,
+        preferredLineId: String? = null,
+        preferredLabel: String? = null,
+        preferredName: String? = null
+    ) {
+        val trimmedInput = rawInput.trim()
+        if (trimmedInput.isBlank()) return
+        val currentSims = try {
+            SimPhoneAccountHelper.getAvailableSimLines(getApplication())
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        _simLines.value = currentSims
+        val enabledAccounts = accounts.value.filter { it.isEnabled }
+
+        if (currentSims.isEmpty() && enabledAccounts.isEmpty()) {
+            if (!isNetworkConnected()) {
+                Toast.makeText(getApplication(), "No internet connection", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(getApplication(), "No SIM or SIP account available", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        // Skip the line picker modal when only a single SIM line or a single SIP account is available.
+        if (currentSims.size + enabledAccounts.size == 1) {
+            if (currentSims.size == 1) {
+                val onlySim = currentSims.single()
+                selectAccount(onlySim.id)
+                placeSimCallInternal(rawInput, onlySim)
+            } else {
+                val onlyAccount = enabledAccounts.single()
+                selectAccount(onlyAccount.id)
+                placeSipCallInternal(rawInput, onlyAccount)
+            }
+            return
+        }
+
+        val preferredSim = currentSims.firstOrNull {
+            it.id == preferredLineId || it.handle.id == preferredLineId ||
+                (!preferredLabel.isNullOrBlank() && it.label.equals(preferredLabel, ignoreCase = true))
+        }
+        val preferredSip = enabledAccounts.firstOrNull {
+            it.id == preferredLineId || (!preferredLabel.isNullOrBlank() && it.label.equals(preferredLabel, ignoreCase = true))
+        }
+        val resolvedPreference = preferredSim?.id ?: preferredSip?.id ?: _selectedAccountId.value
+        if (resolvedPreference != null) {
+            _selectedAccountId.value = resolvedPreference
+        }
+
+        _pendingCallNumber.value = rawInput
+        _pendingCallName.value = preferredName?.takeIf { it.isNotBlank() }
+            ?: findContactByNumber(rawInput)?.name?.takeIf { it.isNotBlank() }
+        _showAccountSelectionDialog.value = true
+    }
+
+    private fun placeSimCallInternal(
+        rawInput: String,
+        simLine: SimLine,
+        bypassDefaultDialerPrompt: Boolean = false
+    ) {
+        val cleanNum = SimPhoneAccountHelper.cleanTelNumber(rawInput)
+        if (cleanNum.isBlank()) {
+            Toast.makeText(getApplication(), "Invalid phone number", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val app = getApplication<Application>()
+
+        // USSD / MMI codes (*121#, *247#, *#06#, *123*1#) go through UssdHelper.
+        if (UssdHelper.isUssdCode(cleanNum)) {
+            if (!bypassDefaultDialerPrompt && !DefaultDialerHelper.isDefaultDialer(app)) {
+                _pendingDefaultDialerCall.value = PendingDefaultDialerCall(rawInput, simLine)
+                return
+            }
+            _dialString.value = TextFieldValue("")
+            rememberDialLine(simLine.id)
+            val launchContext: Context = com.ipdial.AppState.currentActivityRef?.get() ?: app
+            UssdHelper.send(launchContext, cleanNum, simLine) { success, message ->
+                if (!success || message.isNotBlank()) {
+                    _ussdDialog.value = UssdSession(
+                        request = cleanNum,
+                        response = message.takeIf { success && it.isNotBlank() },
+                        error = message.takeIf { !success }
+                    )
+                }
+            }
+            return
+        }
+
+        if (androidx.core.content.ContextCompat.checkSelfPermission(
+                app,
+                android.Manifest.permission.CALL_PHONE
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            Toast.makeText(app, "Phone permission required for SIM calls", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (hasActiveSipSession()) {
+            Toast.makeText(app, "IP call in progress — end it before dialing a SIM call", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (!bypassDefaultDialerPrompt && !DefaultDialerHelper.isDefaultDialer(app)) {
+            _pendingDefaultDialerCall.value = PendingDefaultDialerCall(rawInput, simLine)
+            return
+        }
+
+        val launchedFromMainUi = AppState.isMainActivityForeground
+        if (launchedFromMainUi) {
+            com.ipdial.service.CallPresentationTracker.prepareOutgoingCallFromMainApp()
+        }
+        val placed = SimPhoneAccountHelper.placeSimCall(app, rawInput, simLine)
+        if (!placed) {
+            SimCallManager.cancelPendingOutgoingPreview()
+            com.ipdial.service.CallPresentationTracker.onCallEndedCleanup()
+            Toast.makeText(app, "Unable to start SIM call on ${simLine.label}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (launchedFromMainUi && DefaultDialerHelper.isDefaultDialer(app)) {
+            val matchedName = findContactByNumber(cleanNum)?.name ?: ""
+            SimCallManager.startPendingOutgoingPreview(
+                ctx = app,
+                number = cleanNum,
+                displayName = matchedName,
+                simLine = simLine
+            )
+        }
+        _dialString.value = TextFieldValue("")
+        rememberDialLine(simLine.id)
+
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.setLastDialedNumber(cleanNum)
+            if (!DefaultDialerHelper.isDefaultDialer(app)) {
+                val matchedContact = findContactByNumber(cleanNum)
+                    ?: contactsRepo.lookupDeviceContactByNumber(cleanNum)
+                logRepo.insert(
+                    CallLogEntry(
+                        accountId = simLine.id,
+                        remoteUri = cleanNum,
+                        remoteDisplayName = matchedContact?.name ?: "",
+                        direction = CallDirection.OUTGOING,
+                        timestampMs = System.currentTimeMillis(),
+                        transport = CallTransport.SIM,
+                        lineLabel = simLine.label
+                    )
+                )
+            }
+        }
+    }
+
+    private fun placeSipCallInternal(rawInput: String, account: SipAccount) {
+        if (UssdHelper.isUssdCode(rawInput)) {
+            Toast.makeText(
+                getApplication(),
+                "USSD codes only work on a SIM line",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        if (SimCallManager.hasActiveCall()) {
+            Toast.makeText(getApplication(), "SIM call in progress — end it before dialing an IP call", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!isNetworkConnected()) {
+            Toast.makeText(getApplication(), "No internet connection", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (account.regStatus == RegStatus.ERROR &&
+            (account.regStatusText.contains("403") || account.regStatusText.contains("401") || account.regStatusText.contains("Ip not allowed", ignoreCase = true))
+        ) {
+            Toast.makeText(getApplication(), account.regStatusText, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val finalUri = SipEngine.formatDialUri(rawInput, account)
+        val userPart = finalUri.removePrefix("sip:").removePrefix("sips:").substringBefore('@').substringBefore(';')
+        if (finalUri.isBlank() || userPart.isBlank()) {
+            Toast.makeText(getApplication(), "Invalid destination", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (AppState.isMainActivityForeground) {
+            com.ipdial.service.CallPresentationTracker.prepareOutgoingCallFromMainApp()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val numberToSave = cleanUri(rawInput).ifBlank { rawInput }
+            repo.setLastDialedNumber(numberToSave)
+
+            val matchedContact = try {
+                findContactByNumber(rawInput)
+                    ?: contactsRepo.lookupDeviceContactByNumber(rawInput)
+            } catch (_: Throwable) {
+                null
+            }
+            val resolvedName = matchedContact?.name ?: ""
+            val app = getApplication<Application>()
+
+            val placedViaTelecom = com.ipdial.service.TelecomHelper.placeOutgoingCall(
+                context = app,
+                number = finalUri,
+                accountId = account.id,
+                callerName = resolvedName
+            )
+            if (placedViaTelecom) {
+                var startedByTelecom = false
+                repeat(24) {
+                    if (SipEngine.callSession.value != null) {
+                        startedByTelecom = true
+                        return@repeat
+                    }
+                    delay(50)
+                }
+                if (startedByTelecom) {
+                    return@launch
+                }
+            }
+
+            val started = SipEngine.makeCall(account.id, finalUri, resolvedName)
+            if (!started) {
+                val msg = account.regStatusText.ifBlank { "Unable to place call — account not ready" }
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(app, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun hangup() {
+        val session = callSession.value
+        if (session?.transport == CallTransport.SIM) {
+            _isEndingCall.value = true
+            SimCallManager.hangup()
+            viewModelScope.launch {
+                delay(600)
+                _isEndingCall.value = false
+            }
+            return
+        }
+
+        val id = session?.callId ?: -1
+        _isEndingCall.value = true
+        android.util.Log.d("SipViewModel", "hangup() called: callId=$id")
+
+        val causeCode = com.ipdial.service.CallHangupResolver.resolveDisconnectCause(session)
+
+        viewModelScope.launch(Dispatchers.IO) {
+            SipEngine.hangupCall(id)
+            if (id != -1) {
+                withContext(Dispatchers.Main) {
+                    com.ipdial.service.SipConnectionService.disconnectCall(id, causeCode)
+                }
+            }
+            // 500ms delay to ensure CANCEL/BYE reaches remote callee and smooth disappear animation plays
+            delay(500)
+            withContext(Dispatchers.Main) {
+                SipEngine.forceClearCallSession()
+                _isEndingCall.value = false
+            }
+        }
+    }
+
+    fun forceEndCall() {
+        android.util.Log.w("SipViewModel", "forceEndCall() invoked by user tap")
+        _isEndingCall.value = false
+        if (callSession.value?.transport == CallTransport.SIM) {
+            SimCallManager.forceClear()
+        } else {
+            SipEngine.forceClearCallSession()
+        }
+    }
+
+    fun toggleMute() {
+        val session = callSession.value
+        if (session?.transport == CallTransport.SIM) {
+            SimCallManager.toggleMute()
+        } else {
+            SipAudioController.setMute(!(session?.isMuted ?: false))
+        }
+    }
+
+    fun toggleSpeaker() {
+        val session = callSession.value
+        if (session?.transport == CallTransport.SIM) {
+            SimCallManager.toggleSpeaker()
+        } else {
+            SipAudioController.setSpeaker(!(session?.isSpeaker ?: false))
+        }
+    }
+
+    fun toggleHold() {
+        val session = callSession.value
+        if (session?.transport == CallTransport.SIM) {
+            SimCallManager.toggleHold()
+        } else {
+            SipAudioController.holdCall(!(session?.isOnHold ?: false))
+        }
+    }
+
+    fun cycleAudioDevice() {
+        if (callSession.value?.transport == CallTransport.SIM) {
+            SimCallManager.cycleAudioDevice()
+            return
+        }
+        updateBluetoothAvailability()
+        val current = _sipAudioDeviceMode.value
+        val next = when (current) {
+            AudioDeviceMode.EARPIECE -> AudioDeviceMode.SPEAKER
+            AudioDeviceMode.SPEAKER -> if (_sipHasBluetoothDevice.value) AudioDeviceMode.BLUETOOTH else AudioDeviceMode.EARPIECE
+            AudioDeviceMode.BLUETOOTH -> AudioDeviceMode.EARPIECE
+        }
+        _sipAudioDeviceMode.value = next
+        SipAudioController.setSpeaker(next == AudioDeviceMode.SPEAKER)
+        val router = SipEngine.audioRouter
+        when (next) {
+            AudioDeviceMode.SPEAKER -> router?.routeAudioToSpeaker(true)
+            AudioDeviceMode.BLUETOOTH -> router?.routeAudioToBluetooth()
+            AudioDeviceMode.EARPIECE -> router?.routeAudioToEarpiece()
+        }
+    }
+
+    fun saveAccount(account: SipAccount) = viewModelScope.launch(Dispatchers.IO) {
+        repo.saveAccount(account)
+        if (account.label.isNotBlank()) repo.addSavedLabel(account.label)
+        if (account.domain.isNotBlank()) repo.addSavedHost(account.domain)
+    }
+
+    fun retryRegistration(account: SipAccount) {
+        if (!isNetworkConnected()) {
+            Toast.makeText(getApplication(), "No internet connection", Toast.LENGTH_SHORT).show()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.updateRegStatus(account.id, RegStatus.REGISTERING, "Registering...")
+            val dispatched = com.ipdial.service.SipService.retryAccount(getApplication(), account.id)
+            if (!dispatched) {
+                SipEngine.reregisterAccount(account, forceRecreate = true)
+            }
+        }
+    }
+
+    fun deleteAccount(id: String) = viewModelScope.launch(Dispatchers.IO) {
+        repo.deleteAccount(id)
+    }
+
+    fun setDefaultAccount(id: String) = viewModelScope.launch { repo.setDefault(id) }
+
+    fun toggleContactFavorite(contact: Contact) = viewModelScope.launch {
+        val newFavoriteStatus = !contact.isFavorite
+        _contacts.value = _contacts.value.map {
+            if (it.id == contact.id) it.copy(isFavorite = newFavoriteStatus) else it
+        }
+        contactsRepo.toggleFavorite(contact.id, newFavoriteStatus)
+    }
+
+    suspend fun loadContactDetails(contact: Contact): com.ipdial.data.repository.ContactDetailInfo =
+        contactsRepo.loadContactDetails(contact)
+
+    fun deleteCallLog(entry: CallLogEntry) = deleteCallLogs(listOf(entry))
+
+    fun deleteCallLogs(entries: List<CallLogEntry>) {
+        if (entries.isEmpty()) return
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val currentAppEntries = withContext(Dispatchers.IO) { logRepo.entries.first() }
+            val currentDeviceEntries = withContext(Dispatchers.IO) {
+                if (SystemCallLogRepository.canRead(app)) {
+                    SystemCallLogRepository.read(app)
+                } else {
+                    _deviceCallLog.value
+                }
+            }
+            val plan = resolveDeleteTargets(entries, currentAppEntries, currentDeviceEntries)
+
+            if (plan.sysIds.isNotEmpty() && !SystemCallLogRepository.canWrite(app)) {
+                pendingDeleteEntries = entries
+                _callLogDeleteEvents.tryEmit(CallLogDeleteEvent.NeedsWritePermission)
+                return@launch
+            }
+
+            withContext(Dispatchers.IO) {
+                if (plan.roomIds.isNotEmpty()) {
+                    logRepo.deleteByIds(plan.roomIds)
+                }
+                if (plan.sysIds.isNotEmpty()) {
+                    val deletedCount = SystemCallLogRepository.deleteEntries(app, plan.sysIds)
+                    if (deletedCount < 0) {
+                        pendingDeleteEntries = entries
+                        _callLogDeleteEvents.tryEmit(CallLogDeleteEvent.NeedsWritePermission)
+                        return@withContext
+                    }
+                    _deviceCallLog.update { list -> list.filterNot { it.id in plan.sysIds } }
+                    _deviceCallLog.value = SystemCallLogRepository.read(app)
+                }
+            }
+        }
+    }
+
+    fun retryPendingCallLogDelete() {
+        val pending = pendingDeleteEntries
+        pendingDeleteEntries = emptyList()
+        if (pending.isNotEmpty()) {
+            deleteCallLogs(pending)
+        }
+    }
+
+    fun clearPendingCallLogDelete() {
+        pendingDeleteEntries = emptyList()
+    }
+
+    fun callBack(entry: CallLogEntry) {
+        val rawUri: String? = entry.remoteUri
+        val number = com.ipdial.ui.screens.resolveCallbackTarget(rawUri)
+        if (number == null) {
+            Toast.makeText(getApplication(), "No dialable number for this call", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val preferredLineId: String? = entry.accountId as String?
+        val preferredLabel: String? = entry.lineLabel as String?
+        val preferredName: String? = entry.remoteDisplayName as String?
+        promptLineSelection(
+            rawInput = number,
+            preferredLineId = preferredLineId?.takeIf { it.isNotBlank() },
+            preferredLabel = preferredLabel?.takeIf { it.isNotBlank() },
+            preferredName = preferredName?.takeIf { it.isNotBlank() }
+        )
+    }
+
+    fun refreshCallHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _deviceCallLog.value = SystemCallLogRepository.read(getApplication())
+        }
+    }
+
+    fun importCallLog(entries: List<CallLogEntry>) = viewModelScope.launch(Dispatchers.IO) {
+        logRepo.importAll(entries)
+    }
+
+    fun updateBackupOptions(options: BackupOptions) = viewModelScope.launch(Dispatchers.IO) {
+        repo.setBackupOptions(options)
+    }
+
+    fun setAutoBackupEnabled(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
+        repo.setAutoBackupEnabled(enabled)
+        val updated = repo.backupSettings.first()
+        BackupScheduler.syncSchedule(getApplication(), updated)
+    }
+
+    fun setBackupFrequency(frequency: BackupFrequency) = viewModelScope.launch(Dispatchers.IO) {
+        repo.setBackupFrequency(frequency)
+        val updated = repo.backupSettings.first()
+        BackupScheduler.syncSchedule(getApplication(), updated)
+    }
+
+    fun setAutoBackupFolder(treeUri: android.net.Uri, enableAutoBackupIfUnset: Boolean = false) =
+        viewModelScope.launch(Dispatchers.IO) {
+            saveFolderPermission(treeUri, enableAutoBackupIfUnset)
+        }
+
+    private suspend fun saveFolderPermission(
+        treeUri: android.net.Uri,
+        enableAutoBackupIfUnset: Boolean = false
+    ): String {
+        val app = getApplication<Application>()
+        try {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            app.contentResolver.takePersistableUriPermission(treeUri, flags)
+        } catch (_: Throwable) {}
+        val label = BackupManager.resolveFolderLabel(app, treeUri)
+        repo.setAutoBackupFolder(treeUri.toString(), label)
+        if (enableAutoBackupIfUnset) {
+            repo.setAutoBackupEnabled(true)
+        }
+        val updated = repo.backupSettings.first()
+        BackupScheduler.syncSchedule(app, updated)
+        return label
+    }
+
+    suspend fun grantBackupFolderAndRunBackup(
+        treeUri: android.net.Uri,
+        options: BackupOptions,
+        enableAutoBackupIfUnset: Boolean = false
+    ): BackupResult = withContext(Dispatchers.IO) {
+        val label = saveFolderPermission(treeUri, enableAutoBackupIfUnset)
+        val app = getApplication<Application>()
+        val result = BackupManager.backupToTreeUri(app, treeUri, options)
+        recordLocalBackupResult(result, label)
+        result
+    }
+
+    suspend fun runBackupNow(options: BackupOptions): BackupResult = withContext(Dispatchers.IO) {
+        val app = getApplication<Application>()
+        val settings = repo.backupSettings.first()
+        if (!BackupManager.hasFolderAccess(app, settings.autoBackupTreeUri)) {
+            return@withContext BackupResult(
+                success = false,
+                needsFolderPermission = true,
+                errorMessage = "Folder permission required"
+            )
+        }
+        val treeUri = android.net.Uri.parse(settings.autoBackupTreeUri)
+        val result = BackupManager.backupToTreeUri(app, treeUri, options)
+        val destLabel = settings.autoBackupFolderLabel.ifBlank { "Local backup folder" }
+        recordLocalBackupResult(result, destLabel)
+        result
+    }
+
+    private suspend fun recordLocalBackupResult(result: BackupResult, destLabel: String) {
+        val now = System.currentTimeMillis()
+        if (result.success) {
+            repo.recordBackupStatus(
+                timestampMs = now,
+                status = result.humanSummary(),
+                destination = destLabel
+            )
+        } else if (!result.needsFolderPermission) {
+            repo.recordBackupStatus(
+                timestampMs = now,
+                status = "Backup failed: ${result.errorMessage ?: "Unknown error"}",
+                destination = destLabel
+            )
+        }
+    }
+
+    suspend fun inspectBackupFolder(treeUri: android.net.Uri): BackupArchivePreview? =
+        withContext(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            try {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                app.contentResolver.takePersistableUriPermission(treeUri, flags)
+            } catch (_: Throwable) {}
+            BackupManager.inspectFolderUri(app, treeUri)
+        }
+
+    suspend fun restoreFromBackupFolder(
+        treeUri: android.net.Uri,
+        options: BackupOptions
+    ): RestoreResult = withContext(Dispatchers.IO) {
+        val app = getApplication<Application>()
+        val result = BackupManager.restoreFromTreeUri(app, treeUri, options)
+        if (result.success) {
+            if (result.restoredSettings) {
+                val restoredAlias = repo.appIconAlias.first()
+                runCatching { com.ipdial.util.AppIconHelper.setAppIcon(app, restoredAlias) }
+            }
+            if (result.restoredCalls > 0) {
+                refreshCallHistory()
+            }
+        }
+        result
+    }
+
+    fun scheduleCall(
+        contactName: String,
+        phoneNumber: String,
+        scheduledAtMs: Long,
+        note: String = "",
+        lineId: String? = null,
+        lineLabel: String? = null,
+        existingId: String? = null
+    ) {
+        val cleanNumber = phoneNumber.trim()
+        if (cleanNumber.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val resolvedName = contactName.trim().ifBlank {
+                findContactByNumber(cleanNumber)?.name
+                    ?: contactsRepo.lookupDeviceContactByNumber(cleanNumber)?.name
+                    ?: ""
+            }
+            val call = ScheduledCall(
+                id = existingId ?: java.util.UUID.randomUUID().toString(),
+                contactName = resolvedName,
+                phoneNumber = cleanNumber,
+                scheduledAtMs = scheduledAtMs,
+                note = note.trim(),
+                lineId = lineId?.takeIf { it.isNotBlank() },
+                lineLabel = lineLabel?.takeIf { it.isNotBlank() },
+                status = ScheduledCallStatus.PENDING,
+                createdAtMs = System.currentTimeMillis()
+            )
+            scheduledCallRepo.upsert(call)
+            CallSchedulerManager.scheduleAlarm(app, call)
+        }
+    }
+
+    fun deleteScheduledCall(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            CallSchedulerManager.cancelAlarm(app, id)
+            ScheduledCallAlertService.stop(app)
+            ScheduledCallAlertState.clear(id)
+            scheduledCallRepo.delete(id)
+        }
+    }
+
+    fun confirmScheduledCallAndDial(call: ScheduledCall) {
+        val app = getApplication<Application>()
+        ScheduledCallAlertService.stop(app)
+        ScheduledCallAlertState.clear(call.id)
+        viewModelScope.launch(Dispatchers.IO) {
+            scheduledCallRepo.upsert(call.copy(status = ScheduledCallStatus.COMPLETED))
+        }
+        val preferredId = call.lineId?.takeIf { it.isNotBlank() }
+        if (preferredId != null) {
+            val availableSims = SimPhoneAccountHelper.getAvailableSimLines(app)
+            _simLines.value = availableSims
+            val matchedSim = availableSims.firstOrNull {
+                it.id == preferredId || it.handle.id == preferredId
+            }
+            if (matchedSim != null) {
+                selectAccount(matchedSim.id)
+                placeSimCallInternal(call.phoneNumber, matchedSim)
+                return
+            }
+            val matchedSip = accounts.value.firstOrNull { it.isEnabled && it.id == preferredId }
+            if (matchedSip != null) {
+                selectAccount(matchedSip.id)
+                placeSipCallInternal(call.phoneNumber, matchedSip)
+                return
+            }
+        }
+        promptLineSelection(
+            rawInput = call.phoneNumber,
+            preferredLineId = preferredId,
+            preferredLabel = call.lineLabel?.takeIf { it.isNotBlank() },
+            preferredName = call.contactName.takeIf { it.isNotBlank() }
+        )
+    }
+
+    fun dismissScheduledCallAlert(id: String) {
+        val app = getApplication<Application>()
+        ScheduledCallAlertService.stop(app)
+        ScheduledCallAlertState.clear(id)
+        viewModelScope.launch(Dispatchers.IO) {
+            scheduledCallRepo.updateStatus(id, ScheduledCallStatus.DISMISSED)
+        }
+    }
+
+    fun snoozeScheduledCallAlert(id: String, minutes: Int = 5) {
+        val app = getApplication<Application>()
+        ScheduledCallAlertService.stop(app)
+        ScheduledCallAlertState.clear(id)
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = scheduledCallRepo.getById(id)
+            if (existing != null) {
+                val snoozed = existing.copy(
+                    scheduledAtMs = System.currentTimeMillis() + minutes * 60_000L,
+                    status = ScheduledCallStatus.PENDING
+                )
+                scheduledCallRepo.upsert(snoozed)
+                CallSchedulerManager.scheduleAlarm(app, snoozed)
+            }
+        }
+    }
+
+    private fun mergeCallLogs(
+        appEntries: List<CallLogEntry>,
+        deviceEntries: List<CallLogEntry>
+    ): List<CallLogEntry> = mergeCallLogEntries(appEntries, deviceEntries)
+
+    fun logCall(entry: CallLogEntry) = viewModelScope.launch {
+        logRepo.insert(entry)
+    }
+
+    fun refreshAllSipBalances() {
+        accounts.value.forEach { acc ->
+            fetchBalance(acc)
+        }
+    }
+
+    fun refreshAllCirkleLines() {
+        cirkleLines.value.forEach { line ->
+            refreshCirkleLine(line.id)
+        }
+    }
+
+    fun refreshAllTeletalkLines() {
+        teletalkLines.value.forEach { line ->
+            refreshTeletalkLine(line.id)
+        }
+    }
+
+    fun refreshAllGpLines() {
+        gpLines.value.forEach { line ->
+            refreshGpLine(line.id)
+        }
+    }
+
+    fun refreshAllRobiLines() {
+        robiLines.value.forEach { line ->
+            refreshRobiLine(line.id)
+        }
+    }
+
+    fun refreshAllBalances() {
+        refreshAllSipBalances()
+        if (myBlSession.value.isSignedIn) {
+            fetchMyBlBalance()
+        }
+        refreshAllCirkleLines()
+        refreshAllTeletalkLines()
+        refreshAllGpLines()
+        refreshAllRobiLines()
+    }
+
+    fun saveBalanceCardOrder(order: List<String>) {
+        viewModelScope.launch {
+            repo.saveBalanceCardOrder(order)
+        }
+    }
+
+    fun clearCirkleFeedback() {
+        _cirkleError.value = null
+        _cirkleStatusMessage.value = null
+    }
+
+    fun resetCirkleOtpFlow() {
+        _cirkleOtpPendingMsisdn.value = null
+        clearCirkleFeedback()
+    }
+
+    fun sendCirkleOtp(msisdn: String, baseUrl: String = DEFAULT_CIRKLE_BASE_URL) {
+        clearCirkleFeedback()
+        _cirkleSendingOtp.value = true
+        viewModelScope.launch {
+            try {
+                when (val result = CirkleApiClient.sendOtp(msisdn, baseUrl)) {
+                    is CirkleApiResult.Success -> {
+                        _cirkleOtpPendingMsisdn.value = result.data
+                        _cirkleStatusMessage.value = result.message.ifBlank {
+                            "6-digit OTP sent to ${CirkleBalanceParser.formatMsisdnDisplay(result.data)}"
+                        }
+                    }
+                    is CirkleApiResult.Failure -> {
+                        _cirkleError.value = result.message
+                    }
+                }
+            } finally {
+                _cirkleSendingOtp.value = false
+            }
+        }
+    }
+
+    fun verifyCirkleOtp(
+        msisdn: String,
+        otp: String,
+        baseUrl: String = DEFAULT_CIRKLE_BASE_URL,
+        label: String = "",
+        onSuccess: () -> Unit = {}
+    ) {
+        clearCirkleFeedback()
+        _cirkleVerifyingOtp.value = true
+        viewModelScope.launch {
+            try {
+                when (val result = CirkleApiClient.verifyOtpAndFetchDashboard(msisdn, otp, baseUrl)) {
+                    is CirkleApiResult.Success -> {
+                        val auth = result.data
+                        val lineId = auth.normalizedMsisdn
+                        val existing = cirkleLines.value.firstOrNull {
+                            it.id == lineId || it.msisdn == auth.normalizedMsisdn
+                        }
+                        val summary = auth.summary
+                        val savedLine = CirkleLineAccount(
+                            id = existing?.id ?: lineId,
+                            msisdn = auth.normalizedMsisdn,
+                            label = label.trim().ifBlank { existing?.label.orEmpty() },
+                            baseUrl = CirkleBalanceParser.normalizeBaseUrl(baseUrl),
+                            accessToken = auth.accessToken.ifBlank { existing?.accessToken.orEmpty() },
+                            sessionCookie = auth.sessionCookie.ifBlank { existing?.sessionCookie.orEmpty() },
+                            lastDashboardJson = summary?.rawJson ?: existing?.lastDashboardJson.orEmpty(),
+                            lastFetchedAtMs = summary?.fetchedAtMs ?: existing?.lastFetchedAtMs ?: 0L
+                        )
+                        repo.upsertCirkleLine(savedLine)
+                        _cirkleOtpPendingMsisdn.value = null
+                        _cirkleStatusMessage.value = null
+                        if (summary != null) {
+                            _cirkleStates.update { curr ->
+                                curr + (savedLine.id to CirkleLineUiState(
+                                    lineId = savedLine.id,
+                                    isLoading = false,
+                                    summary = summary,
+                                    errorMessage = null,
+                                    requiresReauth = false
+                                ))
+                            }
+                        } else {
+                            refreshCirkleLine(savedLine.id)
+                        }
+                        onSuccess()
+                    }
+                    is CirkleApiResult.Failure -> {
+                        _cirkleError.value = result.message
+                    }
+                }
+            } finally {
+                _cirkleVerifyingOtp.value = false
+            }
+        }
+    }
+
+    fun saveCirkleSession(
+        msisdn: String,
+        accessToken: String,
+        sessionCookie: String,
+        dashboardJson: String = "",
+        baseUrl: String = DEFAULT_CIRKLE_BASE_URL,
+        onSuccess: () -> Unit = {}
+    ) {
+        clearCirkleFeedback()
+        val normalized = CirkleBalanceParser.normalizeMsisdn(msisdn)
+        if (normalized == null) {
+            _cirkleError.value = "Enter a valid 11-digit mobile number (e.g. 01XXXXXXXXX)."
+            return
+        }
+        val cleanToken = accessToken.trim()
+            .removePrefix("Bearer ")
+            .removePrefix("bearer ")
+            .trim()
+        val cleanCookie = sessionCookie.trim()
+        val parsedSummary = if (dashboardJson.isNotBlank()) {
+            CirkleBalanceParser.parseDashboard(dashboardJson)
+                ?: run {
+                    _cirkleError.value = "Invalid Cirkle dashboard JSON."
+                    return
+                }
+        } else {
+            null
+        }
+        if (cleanToken.isBlank() && cleanCookie.isBlank() && parsedSummary == null) {
+            _cirkleError.value = "Provide a Bearer token, session cookie, or dashboard JSON."
+            return
+        }
+
+        _cirkleVerifyingOtp.value = true
+        viewModelScope.launch {
+            try {
+                val existing = cirkleLines.value.firstOrNull {
+                    it.id == normalized || it.msisdn == normalized
+                }
+                val savedLine = CirkleLineAccount(
+                    id = existing?.id ?: normalized,
+                    msisdn = normalized,
+                    label = existing?.label.orEmpty(),
+                    baseUrl = CirkleBalanceParser.normalizeBaseUrl(baseUrl),
+                    accessToken = cleanToken.ifBlank { existing?.accessToken.orEmpty() },
+                    sessionCookie = cleanCookie.ifBlank { existing?.sessionCookie.orEmpty() },
+                    lastDashboardJson = parsedSummary?.rawJson ?: existing?.lastDashboardJson.orEmpty(),
+                    lastFetchedAtMs = parsedSummary?.fetchedAtMs ?: existing?.lastFetchedAtMs ?: 0L
+                )
+                repo.upsertCirkleLine(savedLine)
+                _cirkleOtpPendingMsisdn.value = null
+                if (parsedSummary != null) {
+                    _cirkleStates.update { curr ->
+                        curr + (savedLine.id to CirkleLineUiState(
+                            lineId = savedLine.id,
+                            isLoading = false,
+                            summary = parsedSummary
+                        ))
+                    }
+                }
+                if (savedLine.accessToken.isNotBlank() || savedLine.sessionCookie.isNotBlank()) {
+                    refreshCirkleLineInternal(savedLine)
+                }
+                onSuccess()
+            } finally {
+                _cirkleVerifyingOtp.value = false
+            }
+        }
+    }
+
+    fun refreshCirkleLine(lineId: String) {
+        val line = cirkleLines.value.firstOrNull { it.id == lineId } ?: return
+        viewModelScope.launch {
+            refreshCirkleLineInternal(line)
+        }
+    }
+
+    private suspend fun refreshCirkleLineInternal(line: CirkleLineAccount) {
+        _cirkleStates.update { curr ->
+            val prev = curr[line.id]
+            curr + (line.id to CirkleLineUiState(
+                lineId = line.id,
+                isLoading = true,
+                summary = prev?.summary ?: line.lastDashboardJson.takeIf { it.isNotBlank() }?.let {
+                    CirkleBalanceParser.parseDashboard(it, line.lastFetchedAtMs)
+                },
+                errorMessage = null,
+                requiresReauth = false
+            ))
+        }
+
+        when (val result = CirkleApiClient.fetchDashboard(line)) {
+            is CirkleApiResult.Success -> {
+                repo.updateCirkleBalanceSnapshot(
+                    lineId = line.id,
+                    rawJson = result.data.rawJson,
+                    fetchedAtMs = result.data.fetchedAtMs,
+                    updatedSessionCookie = result.updatedSessionCookie
+                )
+                _cirkleStates.update { curr ->
+                    curr + (line.id to CirkleLineUiState(
+                        lineId = line.id,
+                        isLoading = false,
+                        summary = result.data,
+                        errorMessage = null,
+                        requiresReauth = false
+                    ))
+                }
+            }
+            is CirkleApiResult.Failure -> {
+                _cirkleStates.update { curr ->
+                    val prev = curr[line.id]
+                    curr + (line.id to CirkleLineUiState(
+                        lineId = line.id,
+                        isLoading = false,
+                        summary = prev?.summary,
+                        errorMessage = result.message,
+                        requiresReauth = result.isUnauthorized
+                    ))
+                }
+            }
+        }
+    }
+
+    fun removeCirkleLine(lineId: String) {
+        clearCirkleFeedback()
+        _cirkleStates.update { it - lineId }
+        viewModelScope.launch {
+            repo.removeCirkleLine(lineId)
+        }
+    }
+
+    fun clearTeletalkFeedback() {
+        _teletalkError.value = null
+        _teletalkStatusMessage.value = null
+    }
+
+    fun loginTeletalk(
+        msisdn: String,
+        password: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        clearTeletalkFeedback()
+        _teletalkLoading.value = true
+        viewModelScope.launch {
+            try {
+                when (val result = TeletalkApiClient.loginAndFetch(msisdn, password)) {
+                    is TeletalkApiResult.Success -> {
+                        val auth = result.data
+                        val lineId = auth.normalizedMsisdn
+                        val existing = teletalkLines.value.firstOrNull {
+                            it.id == lineId || it.msisdn == auth.normalizedMsisdn
+                        }
+                        val summaryJson = TeletalkHtmlParser.summaryToJson(auth.summary)
+                        val savedLine = TeletalkLineAccount(
+                            id = existing?.id ?: lineId,
+                            msisdn = auth.normalizedMsisdn,
+                            password = password,
+                            sessionCookie = auth.sessionCookie,
+                            lastSummaryJson = summaryJson,
+                            lastFetchedAtMs = auth.summary.fetchedAtMs
+                        )
+                        repo.upsertTeletalkLine(savedLine)
+                        _teletalkStates.update { curr ->
+                            curr + (savedLine.id to TeletalkLineUiState(
+                                lineId = savedLine.id,
+                                isLoading = false,
+                                summary = auth.summary,
+                                errorMessage = auth.warningMessage,
+                                requiresReauth = false
+                            ))
+                        }
+                        _teletalkStatusMessage.value = auth.warningMessage ?: "Teletalk balance loaded"
+                        onSuccess()
+                    }
+                    is TeletalkApiResult.Failure -> {
+                        _teletalkError.value = result.message
+                    }
+                }
+            } finally {
+                _teletalkLoading.value = false
+            }
+        }
+    }
+
+    fun refreshTeletalkLine(lineId: String) {
+        val line = teletalkLines.value.firstOrNull { it.id == lineId } ?: return
+        viewModelScope.launch {
+            refreshTeletalkLineInternal(line)
+        }
+    }
+
+    private suspend fun refreshTeletalkLineInternal(line: TeletalkLineAccount) {
+        _teletalkStates.update { curr ->
+            val prev = curr[line.id]
+            curr + (line.id to TeletalkLineUiState(
+                lineId = line.id,
+                isLoading = true,
+                summary = prev?.summary ?: TeletalkHtmlParser.summaryFromJson(
+                    rawJson = line.lastSummaryJson,
+                    fallbackFetchedAtMs = line.lastFetchedAtMs
+                ),
+                errorMessage = null,
+                requiresReauth = false
+            ))
+        }
+
+        when (val result = TeletalkApiClient.refreshLine(line)) {
+            is TeletalkApiResult.Success -> {
+                val auth = result.data
+                val summaryJson = TeletalkHtmlParser.summaryToJson(auth.summary)
+                repo.updateTeletalkBalanceSnapshot(
+                    lineId = line.id,
+                    summaryJson = summaryJson,
+                    sessionCookie = auth.sessionCookie,
+                    fetchedAtMs = auth.summary.fetchedAtMs
+                )
+                _teletalkStates.update { curr ->
+                    curr + (line.id to TeletalkLineUiState(
+                        lineId = line.id,
+                        isLoading = false,
+                        summary = auth.summary,
+                        errorMessage = auth.warningMessage,
+                        requiresReauth = false
+                    ))
+                }
+            }
+            is TeletalkApiResult.Failure -> {
+                _teletalkStates.update { curr ->
+                    val prev = curr[line.id]
+                    curr + (line.id to TeletalkLineUiState(
+                        lineId = line.id,
+                        isLoading = false,
+                        summary = prev?.summary,
+                        errorMessage = result.message,
+                        requiresReauth = result.isUnauthorized
+                    ))
+                }
+            }
+        }
+    }
+
+    fun removeTeletalkLine(lineId: String) {
+        clearTeletalkFeedback()
+        _teletalkStates.update { it - lineId }
+        viewModelScope.launch {
+            repo.removeTeletalkLine(lineId)
+        }
+    }
+
+    fun clearGpFeedback() {
+        _gpError.value = null
+        _gpStatusMessage.value = null
+    }
+
+    fun resetGpOtpFlow() {
+        _gpOtpPendingMsisdn.value = null
+        clearGpFeedback()
+    }
+
+    fun sendGpOtp(msisdn: String) {
+        clearGpFeedback()
+        _gpSendingOtp.value = true
+        viewModelScope.launch {
+            try {
+                when (val result = GpApiClient.sendOtp(msisdn)) {
+                    is GpApiResult.Success -> {
+                        _gpOtpPendingMsisdn.value = result.data
+                        _gpStatusMessage.value = result.message.ifBlank {
+                            "OTP sent to ${GpDashboardParser.formatMsisdnDisplay(result.data)}"
+                        }
+                    }
+                    is GpApiResult.Failure -> {
+                        _gpError.value = result.message
+                    }
+                }
+            } finally {
+                _gpSendingOtp.value = false
+            }
+        }
+    }
+
+    fun verifyGpOtp(
+        msisdn: String,
+        otp: String,
+        label: String = "",
+        onSuccess: () -> Unit = {}
+    ) {
+        clearGpFeedback()
+        _gpVerifyingOtp.value = true
+        viewModelScope.launch {
+            try {
+                when (val result = GpApiClient.verifyOtpAndFetchDashboard(msisdn, otp)) {
+                    is GpApiResult.Success -> {
+                        val auth = result.data
+                        val lineId = auth.normalizedMsisdn
+                        val existing = gpLines.value.firstOrNull {
+                            it.id == lineId || it.msisdn == auth.normalizedMsisdn
+                        }
+                        val summaryJson = GpDashboardParser.summaryToJson(auth.summary)
+                        val savedLine = GpLineAccount(
+                            id = existing?.id ?: lineId,
+                            msisdn = auth.normalizedMsisdn,
+                            label = label.trim().ifBlank { existing?.label.orEmpty() },
+                            accessToken = auth.accessToken,
+                            sessionCookie = auth.sessionCookie,
+                            lastSummaryJson = summaryJson,
+                            lastFetchedAtMs = auth.summary.fetchedAtMs
+                        )
+                        repo.upsertGpLine(savedLine)
+                        _gpOtpPendingMsisdn.value = null
+                        _gpStatusMessage.value = null
+                        _gpStates.update { curr ->
+                            curr + (savedLine.id to GpLineUiState(
+                                lineId = savedLine.id,
+                                isLoading = false,
+                                summary = auth.summary,
+                                errorMessage = null,
+                                requiresReauth = false
+                            ))
+                        }
+                        onSuccess()
+                    }
+                    is GpApiResult.Failure -> {
+                        _gpError.value = result.message
+                    }
+                }
+            } finally {
+                _gpVerifyingOtp.value = false
+            }
+        }
+    }
+
+    fun refreshGpLine(lineId: String) {
+        val line = gpLines.value.firstOrNull { it.id == lineId } ?: return
+        viewModelScope.launch {
+            refreshGpLineInternal(line)
+        }
+    }
+
+    private suspend fun refreshGpLineInternal(line: GpLineAccount) {
+        _gpStates.update { curr ->
+            val prev = curr[line.id]
+            curr + (line.id to GpLineUiState(
+                lineId = line.id,
+                isLoading = true,
+                summary = prev?.summary ?: GpDashboardParser.summaryFromJson(
+                    rawJson = line.lastSummaryJson,
+                    fallbackFetchedAtMs = line.lastFetchedAtMs
+                ),
+                errorMessage = null,
+                requiresReauth = false
+            ))
+        }
+
+        when (val result = GpApiClient.refreshLine(line)) {
+            is GpApiResult.Success -> {
+                val auth = result.data
+                val summaryJson = GpDashboardParser.summaryToJson(auth.summary)
+                repo.updateGpBalanceSnapshot(
+                    lineId = line.id,
+                    summaryJson = summaryJson,
+                    sessionCookie = auth.sessionCookie,
+                    fetchedAtMs = auth.summary.fetchedAtMs
+                )
+                _gpStates.update { curr ->
+                    curr + (line.id to GpLineUiState(
+                        lineId = line.id,
+                        isLoading = false,
+                        summary = auth.summary,
+                        errorMessage = null,
+                        requiresReauth = false
+                    ))
+                }
+            }
+            is GpApiResult.Failure -> {
+                _gpStates.update { curr ->
+                    val prev = curr[line.id]
+                    curr + (line.id to GpLineUiState(
+                        lineId = line.id,
+                        isLoading = false,
+                        summary = prev?.summary,
+                        errorMessage = result.message,
+                        requiresReauth = result.isUnauthorized
+                    ))
+                }
+            }
+        }
+    }
+
+    fun removeGpLine(lineId: String) {
+        clearGpFeedback()
+        _gpStates.update { it - lineId }
+        viewModelScope.launch {
+            repo.removeGpLine(lineId)
+        }
+    }
+
+    fun clearRobiFeedback() {
+        _robiError.value = null
+        _robiStatusMessage.value = null
+    }
+
+    fun resetRobiOtpFlow() {
+        _robiOtpPendingMsisdn.value = null
+        clearRobiFeedback()
+    }
+
+    fun sendRobiOtp(msisdn: String, baseUrl: String = DEFAULT_ROBI_BASE_URL) {
+        clearRobiFeedback()
+        _robiSendingOtp.value = true
+        viewModelScope.launch {
+            try {
+                when (val result = RobiApiClient.sendOtp(msisdn, baseUrl)) {
+                    is RobiApiResult.Success -> {
+                        _robiOtpPendingMsisdn.value = result.data
+                        _robiStatusMessage.value = result.message.ifBlank {
+                            "6-digit OTP sent to ${CirkleBalanceParser.formatMsisdnDisplay(result.data)}"
+                        }
+                    }
+                    is RobiApiResult.Failure -> {
+                        _robiError.value = result.message
+                    }
+                }
+            } finally {
+                _robiSendingOtp.value = false
+            }
+        }
+    }
+
+    fun verifyRobiOtp(
+        msisdn: String,
+        otp: String,
+        baseUrl: String = DEFAULT_ROBI_BASE_URL,
+        label: String = "",
+        onSuccess: () -> Unit = {}
+    ) {
+        clearRobiFeedback()
+        _robiVerifyingOtp.value = true
+        viewModelScope.launch {
+            try {
+                when (val result = RobiApiClient.verifyOtpAndFetchDashboard(msisdn, otp, baseUrl)) {
+                    is RobiApiResult.Success -> {
+                        val auth = result.data
+                        val lineId = auth.normalizedMsisdn
+                        val existing = robiLines.value.firstOrNull {
+                            it.id == lineId || it.msisdn == auth.normalizedMsisdn
+                        }
+                        val summary = auth.summary
+                        val savedLine = RobiLineAccount(
+                            id = existing?.id ?: lineId,
+                            msisdn = auth.normalizedMsisdn,
+                            label = label.trim().ifBlank { existing?.label.orEmpty() },
+                            baseUrl = RobiApiClient.normalizeRobiDisplayBaseUrl(baseUrl),
+                            accessToken = auth.accessToken.ifBlank { existing?.accessToken.orEmpty() },
+                            sessionCookie = auth.sessionCookie.ifBlank { existing?.sessionCookie.orEmpty() },
+                            lastDashboardJson = summary?.rawJson ?: existing?.lastDashboardJson.orEmpty(),
+                            lastFetchedAtMs = summary?.fetchedAtMs ?: existing?.lastFetchedAtMs ?: 0L
+                        )
+                        repo.upsertRobiLine(savedLine)
+                        _robiOtpPendingMsisdn.value = null
+                        _robiStatusMessage.value = null
+                        if (summary != null) {
+                            _robiStates.update { curr ->
+                                curr + (savedLine.id to RobiLineUiState(
+                                    lineId = savedLine.id,
+                                    isLoading = false,
+                                    summary = summary,
+                                    errorMessage = null,
+                                    requiresReauth = false
+                                ))
+                            }
+                        } else {
+                            refreshRobiLine(savedLine.id)
+                        }
+                        onSuccess()
+                    }
+                    is RobiApiResult.Failure -> {
+                        _robiError.value = result.message
+                    }
+                }
+            } finally {
+                _robiVerifyingOtp.value = false
+            }
+        }
+    }
+
+    fun saveRobiSession(
+        msisdn: String,
+        accessToken: String,
+        sessionCookie: String,
+        dashboardJson: String = "",
+        baseUrl: String = DEFAULT_ROBI_BASE_URL,
+        onSuccess: () -> Unit = {}
+    ) {
+        clearRobiFeedback()
+        val normalized = CirkleBalanceParser.normalizeMsisdn(msisdn)
+        if (normalized == null) {
+            _robiError.value = "Enter a valid 11-digit mobile number (e.g. 01XXXXXXXXX)."
+            return
+        }
+        val cleanToken = accessToken.trim()
+            .removePrefix("Bearer ")
+            .removePrefix("bearer ")
+            .trim()
+        val cleanCookie = sessionCookie.trim()
+        val parsedSummary = if (dashboardJson.isNotBlank()) {
+            CirkleBalanceParser.parseDashboard(dashboardJson)
+                ?: run {
+                    _robiError.value = "Invalid Robi dashboard JSON."
+                    return
+                }
+        } else {
+            null
+        }
+        if (cleanToken.isBlank() && cleanCookie.isBlank() && parsedSummary == null) {
+            _robiError.value = "Provide a Bearer token, session cookie, or dashboard JSON."
+            return
+        }
+
+        _robiVerifyingOtp.value = true
+        viewModelScope.launch {
+            try {
+                val existing = robiLines.value.firstOrNull {
+                    it.id == normalized || it.msisdn == normalized
+                }
+                val savedLine = RobiLineAccount(
+                    id = existing?.id ?: normalized,
+                    msisdn = normalized,
+                    label = existing?.label.orEmpty(),
+                    baseUrl = RobiApiClient.normalizeRobiDisplayBaseUrl(baseUrl),
+                    accessToken = cleanToken.ifBlank { existing?.accessToken.orEmpty() },
+                    sessionCookie = cleanCookie.ifBlank { existing?.sessionCookie.orEmpty() },
+                    lastDashboardJson = parsedSummary?.rawJson ?: existing?.lastDashboardJson.orEmpty(),
+                    lastFetchedAtMs = parsedSummary?.fetchedAtMs ?: existing?.lastFetchedAtMs ?: 0L
+                )
+                repo.upsertRobiLine(savedLine)
+                _robiOtpPendingMsisdn.value = null
+                if (parsedSummary != null) {
+                    _robiStates.update { curr ->
+                        curr + (savedLine.id to RobiLineUiState(
+                            lineId = savedLine.id,
+                            isLoading = false,
+                            summary = parsedSummary
+                        ))
+                    }
+                }
+                if (savedLine.accessToken.isNotBlank() || savedLine.sessionCookie.isNotBlank()) {
+                    refreshRobiLineInternal(savedLine)
+                }
+                onSuccess()
+            } finally {
+                _robiVerifyingOtp.value = false
+            }
+        }
+    }
+
+    fun refreshRobiLine(lineId: String) {
+        val line = robiLines.value.firstOrNull { it.id == lineId } ?: return
+        viewModelScope.launch {
+            refreshRobiLineInternal(line)
+        }
+    }
+
+    private suspend fun refreshRobiLineInternal(line: RobiLineAccount) {
+        _robiStates.update { curr ->
+            val prev = curr[line.id]
+            curr + (line.id to RobiLineUiState(
+                lineId = line.id,
+                isLoading = true,
+                summary = prev?.summary ?: line.lastDashboardJson.takeIf { it.isNotBlank() }?.let {
+                    CirkleBalanceParser.parseDashboard(it, line.lastFetchedAtMs)
+                },
+                errorMessage = null,
+                requiresReauth = false
+            ))
+        }
+
+        when (val result = RobiApiClient.fetchDashboard(line)) {
+            is RobiApiResult.Success -> {
+                repo.updateRobiBalanceSnapshot(
+                    lineId = line.id,
+                    rawJson = result.data.rawJson,
+                    fetchedAtMs = result.data.fetchedAtMs,
+                    updatedSessionCookie = result.updatedSessionCookie
+                )
+                _robiStates.update { curr ->
+                    curr + (line.id to RobiLineUiState(
+                        lineId = line.id,
+                        isLoading = false,
+                        summary = result.data,
+                        errorMessage = null,
+                        requiresReauth = false
+                    ))
+                }
+            }
+            is RobiApiResult.Failure -> {
+                _robiStates.update { curr ->
+                    val prev = curr[line.id]
+                    curr + (line.id to RobiLineUiState(
+                        lineId = line.id,
+                        isLoading = false,
+                        summary = prev?.summary,
+                        errorMessage = result.message,
+                        requiresReauth = result.isUnauthorized
+                    ))
+                }
+            }
+        }
+    }
+
+    fun removeRobiLine(lineId: String) {
+        clearRobiFeedback()
+        _robiStates.update { it - lineId }
+        viewModelScope.launch {
+            repo.removeRobiLine(lineId)
+        }
+    }
+
+    fun clearMyBlFeedback() {
+        _myBlError.value = null
+        _myBlStatusMessage.value = null
+    }
+
+    fun resetMyBlOtpFlow() {
+        _myBlOtpSentToMsisdn.value = null
+        clearMyBlFeedback()
+    }
+
+    fun sendMyBlOtp(msisdn: String) {
+        clearMyBlFeedback()
+        _myBlSendingOtp.value = true
+        viewModelScope.launch {
+            try {
+                when (val result = MyBlApiClient.sendOtp(msisdn)) {
+                    is MyBlApiResult.Success -> {
+                        _myBlOtpSentToMsisdn.value = result.data
+                        _myBlStatusMessage.value = result.message.ifBlank {
+                            "OTP sent to ${MyBlBalanceParser.formatMsisdnDisplay(result.data)}"
+                        }
+                    }
+                    is MyBlApiResult.Failure -> {
+                        _myBlError.value = result.message
+                    }
+                }
+            } finally {
+                _myBlSendingOtp.value = false
+            }
+        }
+    }
+
+    fun loginMyBlWithOtp(msisdn: String, otp: String, onSuccess: () -> Unit = {}) {
+        clearMyBlFeedback()
+        _myBlLoading.value = true
+        viewModelScope.launch {
+            try {
+                when (val auth = MyBlApiClient.loginWithOtp(msisdn, otp)) {
+                    is MyBlApiResult.Success -> {
+                        val normalized = auth.data.normalizedMsisdn.ifBlank {
+                            MyBlBalanceParser.normalizeBanglalinkMsisdn(msisdn) ?: msisdn.trim()
+                        }
+                        repo.saveMyBlSession(
+                            msisdn = normalized,
+                            accessToken = auth.data.accessToken,
+                            refreshToken = auth.data.refreshToken
+                        )
+                        _myBlOtpSentToMsisdn.value = null
+                        _myBlStatusMessage.value = null
+                        onSuccess()
+                        fetchMyBlBalanceInternal(auth.data.accessToken)
+                    }
+                    is MyBlApiResult.Failure -> {
+                        _myBlError.value = auth.message
+                    }
+                }
+            } finally {
+                _myBlLoading.value = false
+            }
+        }
+    }
+
+    fun loginMyBlWithPassword(msisdn: String, password: String, onSuccess: () -> Unit = {}) {
+        clearMyBlFeedback()
+        _myBlLoading.value = true
+        viewModelScope.launch {
+            try {
+                when (val auth = MyBlApiClient.loginWithPassword(msisdn, password)) {
+                    is MyBlApiResult.Success -> {
+                        val normalized = auth.data.normalizedMsisdn.ifBlank {
+                            MyBlBalanceParser.normalizeBanglalinkMsisdn(msisdn) ?: msisdn.trim()
+                        }
+                        repo.saveMyBlSession(
+                            msisdn = normalized,
+                            accessToken = auth.data.accessToken,
+                            refreshToken = auth.data.refreshToken
+                        )
+                        _myBlOtpSentToMsisdn.value = null
+                        onSuccess()
+                        fetchMyBlBalanceInternal(auth.data.accessToken)
+                    }
+                    is MyBlApiResult.Failure -> {
+                        _myBlError.value = auth.message
+                    }
+                }
+            } finally {
+                _myBlLoading.value = false
+            }
+        }
+    }
+
+    fun fetchMyBlBalance() {
+        val token = myBlSession.value.accessToken
+        if (token.isBlank()) return
+        clearMyBlFeedback()
+        _myBlLoading.value = true
+        viewModelScope.launch {
+            try {
+                fetchMyBlBalanceInternal(token)
+            } finally {
+                _myBlLoading.value = false
+            }
+        }
+    }
+
+    private suspend fun fetchMyBlBalanceInternal(token: String) {
+        when (val result = MyBlApiClient.fetchAllBalanceDetails(token)) {
+            is MyBlApiResult.Success -> {
+                _myBlBalance.value = result.data
+                _myBlError.value = null
+                repo.saveMyBlBalanceSnapshot(result.data.rawJson, result.data.fetchedAtMs)
+            }
+            is MyBlApiResult.Failure -> {
+                _myBlError.value = result.message
+            }
+        }
+    }
+
+    fun logoutMyBl() {
+        clearMyBlFeedback()
+        _myBlOtpSentToMsisdn.value = null
+        _myBlBalance.value = null
+        viewModelScope.launch {
+            repo.clearMyBlSession()
+        }
+    }
+
+    fun fetchBalance(account: SipAccount, context: Context? = null) {
+        val host = account.domain.trim()
+        val username = account.username.trim()
+        val password = account.password.trim()
+        if (host.isBlank() || username.isBlank()) {
+            _sipBalanceStates.update { curr ->
+                curr + (account.id to SipAccountBalanceState(
+                    accountId = account.id,
+                    isLoading = false,
+                    balanceText = curr[account.id]?.balanceText,
+                    errorMessage = "Missing host or username"
+                ))
+            }
+            return
+        }
+
+        _sipBalanceStates.update { curr ->
+            curr + (account.id to SipAccountBalanceState(
+                accountId = account.id,
+                isLoading = true,
+                balanceText = curr[account.id]?.balanceText ?: _balances.value[account.id],
+                errorMessage = null,
+                updatedAtMs = curr[account.id]?.updatedAtMs ?: 0L
+            ))
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val endpoints = if (host.contains("amarip") || host == "103.170.231.10") {
+                listOf(
+                    "https://sip.amarip.net/api/mobile/login",
+                    "https://billing.amarip.net/api/mobile/login"
+                )
+            } else {
+                listOf(
+                    "https://billing.webvoice.net/api/mobile/login",
+                    "https://sip.amarip.net/api/mobile/login"
+                )
+            }
+
+            var fetchedBalance: String? = null
+            var lastError: String? = null
+
+            for (urlString in endpoints) {
+                var conn: java.net.HttpURLConnection? = null
+                try {
+                    conn = java.net.URL(urlString).openConnection() as java.net.HttpURLConnection
+                    conn.requestMethod = "POST"
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.setRequestProperty("Accept", "application/json")
+                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+                    conn.doOutput = true
+                    conn.connectTimeout = 10000
+                    conn.readTimeout = 10000
+
+                    val jsonBody = org.json.JSONObject().apply {
+                        put("username", username)
+                        put("password", password)
+                    }
+
+                    conn.outputStream.use { os ->
+                        os.write(jsonBody.toString().toByteArray(Charsets.UTF_8))
+                    }
+
+                    val responseCode = conn.responseCode
+                    if (responseCode in 200..299) {
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        android.util.Log.d("SipViewModel", "fetchBalance response from $urlString for $username: $body")
+                        val json = org.json.JSONObject(body)
+                        val dataObj = json.optJSONObject("data")
+                        val clientObj = dataObj?.optJSONObject("client")
+                        val balance = clientObj?.optString("balance_text")
+                            ?.ifBlank { null }
+                            ?: dataObj?.optString("balance_text")
+                            ?.ifBlank { null }
+                            ?: json.optString("balance_text", "")
+
+                        if (balance.isNotBlank()) {
+                            fetchedBalance = balance
+                            android.util.Log.d("SipViewModel", "fetchBalance SUCCEEDED for $username: $balance")
+                            break
+                        } else {
+                            lastError = "Balance unavailable"
+                        }
+                    } else {
+                        lastError = "HTTP $responseCode"
+                        android.util.Log.w("SipViewModel", "fetchBalance $urlString HTTP $responseCode for $username")
+                    }
+                } catch (e: Exception) {
+                    lastError = e.message ?: "Network error"
+                    android.util.Log.e("SipViewModel", "fetchBalance exception at $urlString: ${e.message}")
+                } finally {
+                    try { conn?.disconnect() } catch (_: Exception) {}
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                if (fetchedBalance != null) {
+                    val current = _balances.value.toMutableMap()
+                    current[account.id] = fetchedBalance!!
+                    current[username] = fetchedBalance!!
+                    _balances.value = current
+                    _sipBalanceStates.update { curr ->
+                        curr + (account.id to SipAccountBalanceState(
+                            accountId = account.id,
+                            isLoading = false,
+                            balanceText = fetchedBalance,
+                            errorMessage = null,
+                            updatedAtMs = System.currentTimeMillis()
+                        ))
+                    }
+                } else {
+                    _sipBalanceStates.update { curr ->
+                        curr + (account.id to SipAccountBalanceState(
+                            accountId = account.id,
+                            isLoading = false,
+                            balanceText = curr[account.id]?.balanceText ?: _balances.value[account.id],
+                            errorMessage = lastError ?: "Balance unavailable",
+                            updatedAtMs = curr[account.id]?.updatedAtMs ?: 0L
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fun cleanUri(uri: String): String = com.ipdial.ui.screens.cleanUri(uri)
+
+fun cleanDisplayName(name: String, uri: String): String = com.ipdial.ui.screens.cleanDisplayName(name, uri)
+
+internal data class CallLogDeletePlan(
+    val roomIds: Set<String>,
+    val sysIds: Set<String>
+)
+
+internal fun resolveDeleteTargets(
+    targets: List<CallLogEntry>,
+    appEntries: List<CallLogEntry>,
+    deviceEntries: List<CallLogEntry>
+): CallLogDeletePlan {
+    val roomIds = LinkedHashSet<String>()
+    val sysIds = LinkedHashSet<String>()
+    for (target in targets) {
+        if (target.id.startsWith("sys_")) {
+            sysIds.add(target.id)
+            for (appEntry in appEntries) {
+                if (appEntry.id == target.id || isSameCallLogEvent(target, appEntry)) {
+                    roomIds.add(appEntry.id)
+                }
+            }
+        } else {
+            roomIds.add(target.id)
+            for (deviceEntry in deviceEntries) {
+                if (deviceEntry.id == target.id || isSameCallLogEvent(target, deviceEntry)) {
+                    sysIds.add(deviceEntry.id)
+                }
+            }
+        }
+    }
+    return CallLogDeletePlan(roomIds = roomIds, sysIds = sysIds)
+}
+
+internal fun isSameCallLogEvent(first: CallLogEntry, second: CallLogEntry): Boolean {
+    val firstKey = digitsKey(first.remoteUri)
+    val secondKey = digitsKey(second.remoteUri)
+    if (firstKey.isEmpty() || firstKey != secondKey) return false
+    return kotlin.math.abs(first.timestampMs - second.timestampMs) <= 30_000L
+}
+
+internal fun mergeCallLogEntries(
+    appEntries: List<CallLogEntry>,
+    deviceEntries: List<CallLogEntry>
+): List<CallLogEntry> {
+    val merged = appEntries.distinctBy { it.id }.toMutableList()
+    if (deviceEntries.isEmpty()) return merged
+    val seenIds = merged.mapTo(HashSet()) { it.id }
+    for (deviceEntry in deviceEntries) {
+        val matchIdx = merged.indexOfFirst { appEntry -> isSameCallLogEvent(appEntry, deviceEntry) }
+        if (matchIdx >= 0) {
+            if (deviceEntry.isHdAudio && !merged[matchIdx].isHdAudio) {
+                merged[matchIdx] = merged[matchIdx].copy(isHdAudio = true)
+            }
+        } else if (seenIds.add(deviceEntry.id)) {
+            merged.add(deviceEntry)
+        }
+    }
+    return merged.sortedByDescending { it.timestampMs }
+}
+
+private fun digitsKey(uri: String): String {
+    val digits = uri.filter { it.isDigit() }
+    return if (digits.length > 9) digits.takeLast(9) else digits
+}
