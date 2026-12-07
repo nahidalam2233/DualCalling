@@ -1,5 +1,4 @@
 package com.nahidalam.dualcalling
-
 import android.Manifest
 import android.app.KeyguardManager
 import android.content.Intent
