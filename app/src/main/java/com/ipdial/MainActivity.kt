@@ -1,4 +1,4 @@
-package com.ipdial
+package com.nahidalam.dualcalling
 
 import android.Manifest
 import android.app.KeyguardManager
