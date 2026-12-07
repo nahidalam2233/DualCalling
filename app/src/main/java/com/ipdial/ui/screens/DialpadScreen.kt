@@ -83,7 +83,8 @@ import kotlinx.coroutines.awaitCancellation
 fun DialpadScreen(
     vm: SipViewModel,
     onOpenDrawer: () -> Unit,
-    onNavigateToAccounts: () -> Unit = {}
+    onNavigateToAccounts: () -> Unit = {},
+    onNavigateToSpeedDial: () -> Unit = {}
 ) {
     val dialTextFieldValue by vm.dialString.collectAsState()
     val dialString = dialTextFieldValue.text
@@ -93,6 +94,14 @@ fun DialpadScreen(
     val keypadDesign by vm.keypadDesign.collectAsState()
     val dialpadVibrate by vm.dialpadVibrate.collectAsState()
     val dialpadBeep by vm.dialpadBeep.collectAsState()
+    val speedDials by vm.speedDials.collectAsState()
+    val speedDialDigits = remember(speedDials) { speedDials.keys }
+    var speedDialPromptDigit by remember { mutableStateOf<Int?>(null) }
+    val onSpeedDialLongPress: (Int) -> Unit = { digit ->
+        if (!vm.triggerSpeedDial(digit)) {
+            speedDialPromptDigit = digit
+        }
+    }
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val haptic = LocalHapticFeedback.current
@@ -232,6 +241,13 @@ fun DialpadScreen(
                                             }
                                         )
                                     }
+                                    DropdownMenuItem(
+                                        text = { Text("Speed dial (1–9)") },
+                                        onClick = {
+                                            showMenu = false
+                                            onNavigateToSpeedDial()
+                                        }
+                                    )
                                 }
                             }
                             InterceptPlatformTextInput(interceptor = { _, _ -> awaitCancellation() }) {
@@ -312,6 +328,8 @@ fun DialpadScreen(
                                 onCallClick = callAction,
                                 fitWithinWidth = fitW,
                                 vibrateOnPress = dialpadVibrate,
+                                speedDialDigits = speedDialDigits,
+                                onSpeedDialLongPress = onSpeedDialLongPress,
                             )
                         } else {
                             Row(
@@ -329,6 +347,8 @@ fun DialpadScreen(
                                     onCallClick = null,
                                     fitWithinWidth = fitW - 68.dp,
                                     vibrateOnPress = dialpadVibrate,
+                                    speedDialDigits = speedDialDigits,
+                                    onSpeedDialLongPress = onSpeedDialLongPress,
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Box(
@@ -579,6 +599,13 @@ fun DialpadScreen(
                                     }
                                 )
                             }
+                            DropdownMenuItem(
+                                text = { Text("Speed dial (1–9)") },
+                                onClick = {
+                                    showMenu = false
+                                    onNavigateToSpeedDial()
+                                }
+                            )
                         }
                     }
                     InterceptPlatformTextInput(interceptor = { _, _ -> awaitCancellation() }) {
@@ -657,6 +684,8 @@ fun DialpadScreen(
                     onZeroLongPress = { onDigit('+') },
                     onCallClick = if (keypadDesign == KeypadDesign.Ring) callAction else null,
                     vibrateOnPress = dialpadVibrate,
+                    speedDialDigits = speedDialDigits,
+                    onSpeedDialLongPress = onSpeedDialLongPress,
                 )
 
                 if (keypadDesign != KeypadDesign.Ring) {
@@ -744,4 +773,21 @@ fun DialpadScreen(
             } // end portrait dialpad Column
         } // end portrait Box
     } // end if/else landscape/portrait
+
+    speedDialPromptDigit?.let { digit ->
+        SpeedDialAssignDialog(
+            digit = digit,
+            existingEntry = speedDials[digit],
+            contacts = contacts,
+            onSave = { label, number ->
+                vm.setSpeedDial(digit = digit, label = label, number = number)
+                speedDialPromptDigit = null
+            },
+            onClear = {
+                vm.clearSpeedDial(digit)
+                speedDialPromptDigit = null
+            },
+            onDismiss = { speedDialPromptDigit = null }
+        )
+    }
 }

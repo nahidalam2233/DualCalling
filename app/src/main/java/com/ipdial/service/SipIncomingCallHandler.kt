@@ -24,9 +24,6 @@ class SipIncomingCallHandler(
             Log.d(TAG, "onIncomingCall: ignoring ghost delivery for callId=${session.callId} (session=${SipEngine.callSession.value?.state}, hasActive=${SipEngine.hasActiveCall(session.callId)})")
         }
         if (isActive) {
-            // Wake up CPU and screen immediately so the incoming call appears over the lock screen
-            wakeLockManager?.acquireWakeLockForIncoming()
-            CallPresentationTracker.onCallStarted(session, com.ipdial.AppState.isMainActivityForeground)
             com.ipdial.util.SipLogger.log("SipService", "Incoming call received: ${session.remoteUri}")
             scope.launch {
                 val accountsNow = repo.accounts.first()
@@ -36,6 +33,27 @@ class SipIncomingCallHandler(
                     SipEngine.hangupCall(session.callId)
                     return@launch
                 }
+
+                val displayName = session.remoteDisplayName
+                val cleanNum = com.ipdial.ui.screens.cleanUri(session.remoteUri)
+                val blockedList = repo.blockedNumbers.first()
+                val blockUnknown = repo.blockUnknownCallers.first()
+                if (com.ipdial.data.model.CallBlockMatcher.isBlocked(
+                        rawNumber = cleanNum,
+                        displayName = displayName,
+                        blockedList = blockedList,
+                        blockUnknownCallers = blockUnknown
+                    )
+                ) {
+                    Log.i(TAG, "Auto-rejecting blocked incoming call from $cleanNum")
+                    com.ipdial.util.SipLogger.log("SipService", "Blocked incoming call rejected: $cleanNum")
+                    SipEngine.hangupCall(session.callId)
+                    return@launch
+                }
+
+                // Wake up CPU and screen immediately so the incoming call appears over the lock screen
+                wakeLockManager?.acquireWakeLockForIncoming()
+                CallPresentationTracker.onCallStarted(session, com.ipdial.AppState.isMainActivityForeground)
 
                 val isDnd = repo.dndEnabled.first()
                 Log.d(TAG, "DND=$isDnd for callId=${session.callId}")
@@ -53,9 +71,6 @@ class SipIncomingCallHandler(
                     showIncomingCallNotificationStatic(context, session.remoteDisplayName, session.callId)
                 }
                 IncomingCallPresentationHelper.launchCallActivityIfPolicyAllows(context, session)
-
-                val displayName = session.remoteDisplayName
-                val cleanNum = com.ipdial.ui.screens.cleanUri(session.remoteUri)
 
                 Log.d(TAG, "Processing incoming call from $cleanNum")
 

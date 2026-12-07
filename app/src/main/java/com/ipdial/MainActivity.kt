@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.CardGiftcard
@@ -66,6 +67,7 @@ import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SimCard
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerDefaults
@@ -143,6 +145,7 @@ import com.ipdial.ui.screens.ActivityLogScreen
 import com.ipdial.ui.screens.AudioCodecScreen
 import com.ipdial.ui.screens.BackupScreen
 import com.ipdial.ui.screens.BalanceScreen
+import com.ipdial.ui.screens.BlockedNumbersScreen
 import com.ipdial.data.scheduler.CallSchedulerManager
 import com.ipdial.data.scheduler.ScheduledCall
 import com.ipdial.data.scheduler.ScheduledCallAlertState
@@ -163,6 +166,7 @@ import com.ipdial.ui.screens.RecordingsScreen
 import com.ipdial.ui.screens.ScheduledCallConfirmOverlay
 import com.ipdial.ui.screens.ServerInspectorScreen
 import com.ipdial.ui.screens.SettingsScreen
+import com.ipdial.ui.screens.SpeedDialScreen
 import com.ipdial.ui.screens.ThemeSettingsScreen
 import com.ipdial.ui.theme.IPDialTheme
 import com.ipdial.ui.theme.glass
@@ -790,7 +794,12 @@ sealed class NavDest(val route: String, val label: String, val icon: ImageVector
     object AudioCodecs : NavDest("audio_codecs", "Audio Codecs", Icons.Default.Audiotrack)
     object ThemeSettings : NavDest("theme_settings", "Theme", Icons.Default.Settings)
     object Backup : NavDest("backup", "Backup & Restore", Icons.Default.Folder)
-    object CallScheduler : NavDest("call_scheduler", "Call Scheduler", Icons.Default.Schedule)
+    object SpeedDial : NavDest("speed_dial", "Speed Dial", Icons.Default.Speed)
+    object BlockedNumbers : NavDest("blocked_numbers", "Call Blocking", Icons.Default.Block)
+    object CallScheduler : NavDest("call_scheduler?name={name}&number={number}", "Call Scheduler", Icons.Default.Schedule) {
+        fun route(name: String = "", number: String = ""): String =
+            "call_scheduler?name=${android.net.Uri.encode(name)}&number=${android.net.Uri.encode(number)}"
+    }
     object IncomingCallStyle : NavDest("incoming_call_style", "Incoming Call Style", Icons.Default.Call)
     object DialpadStyle : NavDest("dialpad_style", "Dialpad Style", Icons.Default.Dialpad)
     object ServerInspector : NavDest("server_inspector", "Server Inspector", Icons.Default.NetworkCheck)
@@ -1332,6 +1341,9 @@ fun MainPagerScreen(
                             pagerState.animateScrollToPage(1)
                         }
                     },
+                    onScheduleCallBack = { name, number ->
+                        navController.navigate(NavDest.CallScheduler.route(name = name, number = number))
+                    },
                     onOpenContactDetails = { contactId, number, displayName ->
                         navController.navigate(
                             NavDest.ContactDetails.route(
@@ -1348,7 +1360,8 @@ fun MainPagerScreen(
                 1 -> DialpadScreen(
                     vm = vm, 
                     onOpenDrawer = onOpenMenu,
-                    onNavigateToAccounts = { navController.navigate(NavDest.Accounts.route) }
+                    onNavigateToAccounts = { navController.navigate(NavDest.Accounts.route) },
+                    onNavigateToSpeedDial = { navController.navigate(NavDest.SpeedDial.route) }
                 )
                 2 -> ContactsScreen(
                     vm = vm, 
@@ -1425,7 +1438,9 @@ fun AppNavHost(
                 onNavigateToPrivacy = { navController.navigate(NavDest.Privacy.route) },
                 onNavigateToAbout = { navController.navigate(NavDest.About.route) },
                 onNavigateToServerInspector = { navController.navigate(NavDest.ServerInspector.route) },
-                onNavigateToBackup = { navController.navigate(NavDest.Backup.route) }
+                onNavigateToBackup = { navController.navigate(NavDest.Backup.route) },
+                onNavigateToSpeedDial = { navController.navigate(NavDest.SpeedDial.route) },
+                onNavigateToBlockedNumbers = { navController.navigate(NavDest.BlockedNumbers.route) }
             ) 
         }
         composable(NavDest.Backup.route) {
@@ -1434,9 +1449,31 @@ fun AppNavHost(
                 onBack = { navController.popBackStack() }
             )
         }
-        composable(NavDest.CallScheduler.route) {
+        composable(NavDest.SpeedDial.route) {
+            SpeedDialScreen(
+                vm = vm,
+                onBack = { navController.popBackStack() }
+            )
+        }
+        composable(NavDest.BlockedNumbers.route) {
+            BlockedNumbersScreen(
+                vm = vm,
+                onBack = { navController.popBackStack() }
+            )
+        }
+        composable(
+            route = NavDest.CallScheduler.route,
+            arguments = listOf(
+                navArgument("name") { type = NavType.StringType; defaultValue = "" },
+                navArgument("number") { type = NavType.StringType; defaultValue = "" }
+            )
+        ) { backStackEntry ->
+            val prefillName = android.net.Uri.decode(backStackEntry.arguments?.getString("name").orEmpty())
+            val prefillNumber = android.net.Uri.decode(backStackEntry.arguments?.getString("number").orEmpty())
             CallSchedulerScreen(
                 vm = vm,
+                initialPrefillName = prefillName,
+                initialPrefillNumber = prefillNumber,
                 onBack = { navController.popBackStack() }
             )
         }

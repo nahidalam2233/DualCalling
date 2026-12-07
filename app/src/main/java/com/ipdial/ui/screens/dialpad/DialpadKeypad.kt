@@ -68,7 +68,9 @@ fun DialpadKeypad(
     onCallClick: (() -> Unit)? = null,
     fitWithinWidth: Dp? = null,
     vibrateOnPress: Boolean = true,
-    showDigits: Boolean = true
+    showDigits: Boolean = true,
+    speedDialDigits: Set<Int> = emptySet(),
+    onSpeedDialLongPress: ((Int) -> Unit)? = null,
 ) {
     val haptic = LocalHapticFeedback.current
     val glassMode = LocalGlassMode.current
@@ -103,21 +105,35 @@ fun DialpadKeypad(
                     horizontalArrangement = Arrangement.spacedBy(rowSpacing)
                 ) {
                     row.forEach { (digit, sub, _) ->
+                        val digitInt = digit.toIntOrNull()
+                        val isSpeedDigit = digitInt != null && digitInt in 1..9
+                        val hasSpeedDial = isSpeedDigit && digitInt in speedDialDigits
+                        val keyLongClick: (() -> Unit)? = when {
+                            digit == "0" -> {
+                                {
+                                    if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onZeroLongPress()
+                                }
+                            }
+                            isSpeedDigit && onSpeedDialLongPress != null -> {
+                                {
+                                    if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onSpeedDialLongPress(digitInt!!)
+                                }
+                            }
+                            else -> null
+                        }
                         DialKeyRounded(
                             digit = digit,
                             subLabel = sub,
                             keySize = keySize,
                             showDigit = showDigits,
+                            hasSpeedDial = hasSpeedDial,
                             onClick = {
                                 if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onKeyPress(digit[0])
                             },
-                            onLongClick = if (digit == "0") {
-                                {
-                                    if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onZeroLongPress()
-                                }
-                            } else null,
+                            onLongClick = keyLongClick,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -151,22 +167,36 @@ fun DialpadKeypad(
                 val radians = Math.toRadians(angleDeg.toDouble())
                 val dx = (kotlin.math.cos(radians) * orbitRadius.value).toFloat().dp
                 val dy = (kotlin.math.sin(radians) * orbitRadius.value).toFloat().dp
+                val digitInt = digit.toIntOrNull()
+                val isSpeedDigit = digitInt != null && digitInt in 1..9
+                val hasSpeedDial = isSpeedDigit && digitInt in speedDialDigits
+                val keyLongClick: (() -> Unit)? = when {
+                    digit == "0" -> {
+                        {
+                            if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onZeroLongPress()
+                        }
+                    }
+                    isSpeedDigit && onSpeedDialLongPress != null -> {
+                        {
+                            if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onSpeedDialLongPress(digitInt!!)
+                        }
+                    }
+                    else -> null
+                }
 
                 RotaryKey(
                     digit = digit,
                     subLabel = sub,
                     keySize = keyRadius,
                     showDigit = showDigits,
+                    hasSpeedDial = hasSpeedDial,
                     onClick = {
                         if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onKeyPress(digit[0])
                     },
-                    onLongClick = if (digit == "0") {
-                        {
-                            if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onZeroLongPress()
-                        }
-                    } else null,
+                    onLongClick = keyLongClick,
                     modifier = Modifier
                         .align(Alignment.Center)
                         .offset(x = dx, y = dy)
@@ -239,21 +269,35 @@ fun DialpadKeypad(
                         horizontalArrangement = Arrangement.spacedBy(keyGap)
                     ) {
                         row.forEach { (digit, sub, _) ->
+                            val digitInt = digit.toIntOrNull()
+                            val isSpeedDigit = digitInt != null && digitInt in 1..9
+                            val hasSpeedDial = isSpeedDigit && digitInt in speedDialDigits
+                            val keyLongClick: (() -> Unit)? = when {
+                                digit == "0" -> {
+                                    {
+                                        if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onZeroLongPress()
+                                    }
+                                }
+                                isSpeedDigit && onSpeedDialLongPress != null -> {
+                                    {
+                                        if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onSpeedDialLongPress(digitInt!!)
+                                    }
+                                }
+                                else -> null
+                            }
                             DialKeyOneHand(
                                 digit = digit,
                                 subLabel = sub,
                                 height = oneHandHeight,
                                 showDigit = showDigits,
+                                hasSpeedDial = hasSpeedDial,
                                 onClick = {
                                     if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onKeyPress(digit[0])
                                 },
-                                onLongClick = if (digit == "0") {
-                                    {
-                                        if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onZeroLongPress()
-                                    }
-                                } else null,
+                                onLongClick = keyLongClick,
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -282,21 +326,35 @@ fun DialpadKeypad(
                         .height(gridHeight)
                 ) {
                     row.forEachIndexed { colIndex, (digit, sub, _) ->
+                        val digitInt = digit.toIntOrNull()
+                        val isSpeedDigit = digitInt != null && digitInt in 1..9
+                        val hasSpeedDial = isSpeedDigit && digitInt in speedDialDigits
+                        val keyLongClick: (() -> Unit)? = when {
+                            digit == "0" -> {
+                                {
+                                    if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onZeroLongPress()
+                                }
+                            }
+                            isSpeedDigit && onSpeedDialLongPress != null -> {
+                                {
+                                    if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onSpeedDialLongPress(digitInt!!)
+                                }
+                            }
+                            else -> null
+                        }
                         DialKey(
                             digit = digit,
                             subLabel = sub,
                             height = gridHeight,
                             showDigit = showDigits,
+                            hasSpeedDial = hasSpeedDial,
                             onClick = {
                                 if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onKeyPress(digit[0])
                             },
-                            onLongClick = if (digit == "0") {
-                                {
-                                    if (vibrateOnPress) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onZeroLongPress()
-                                }
-                            } else null,
+                            onLongClick = keyLongClick,
                             modifier = Modifier.weight(1f)
                         )
                         if (colIndex < 2) {
@@ -323,6 +381,7 @@ fun DialKeyRounded(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     showDigit: Boolean = true,
+    hasSpeedDial: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val isGlass = LocalGlassMode.current != GlassMode.None
@@ -355,6 +414,16 @@ fun DialKeyRounded(
                     )
             ) {
             Box(contentAlignment = Alignment.Center) {
+                if (hasSpeedDial) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 8.dp, end = 10.dp)
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary)
+                    )
+                }
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
@@ -395,6 +464,7 @@ fun RotaryKey(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     showDigit: Boolean = true,
+    hasSpeedDial: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val isGlass = LocalGlassMode.current != GlassMode.None
@@ -431,6 +501,16 @@ fun RotaryKey(
                 ),
             contentAlignment = Alignment.Center
         ) {
+            if (hasSpeedDial) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 4.dp)
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+            }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
@@ -469,6 +549,7 @@ fun DialKey(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     showDigit: Boolean = true,
+    hasSpeedDial: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val glassMode = LocalGlassMode.current
@@ -487,6 +568,16 @@ fun DialKey(
             ),
         contentAlignment = Alignment.Center
     ) {
+        if (hasSpeedDial) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 6.dp, end = 12.dp)
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary)
+            )
+        }
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
@@ -522,6 +613,7 @@ fun DialKeyOneHand(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     showDigit: Boolean = true,
+    hasSpeedDial: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val isGlass = LocalGlassMode.current != GlassMode.None
@@ -551,6 +643,16 @@ fun DialKeyOneHand(
                 )
         ) {
         Box(contentAlignment = Alignment.Center) {
+            if (hasSpeedDial) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 6.dp, end = 8.dp)
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+            }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,

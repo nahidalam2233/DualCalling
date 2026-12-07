@@ -32,8 +32,10 @@ import androidx.compose.material.icons.automirrored.filled.CallMissed
 import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -185,11 +187,14 @@ fun CallLogItem(
     count: Int = 1,
     account: SipAccount?,
     contact: Contact?,
+    isBlocked: Boolean = false,
     onClick: () -> Unit,
     onCall: () -> Unit,
     onCopy: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onScheduleCallBack: (() -> Unit)? = null,
+    onToggleBlock: (() -> Unit)? = null,
     onAddToContact: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -276,6 +281,23 @@ fun CallLogItem(
                     if (entry.isHdAudio) {
                         CompactHdBadge()
                     }
+                    if (isBlocked) {
+                        Surface(
+                            shape = RoundedCornerShape(5.dp),
+                            color = MaterialTheme.colorScheme.errorContainer
+                        ) {
+                            Text(
+                                text = "Blocked",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 10.sp,
+                                    lineHeight = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -337,6 +359,33 @@ fun CallLogItem(
                 text = { Text("Edit before call") },
                 onClick = { expanded = false; onEdit() }
             )
+            if (onScheduleCallBack != null) {
+                DropdownMenuItem(
+                    text = { Text("Schedule call back") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Schedule,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    onClick = { expanded = false; onScheduleCallBack() }
+                )
+            }
+            if (onToggleBlock != null) {
+                DropdownMenuItem(
+                    text = { Text(if (isBlocked) "Unblock number" else "Block number") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Block,
+                            contentDescription = null,
+                            tint = if (isBlocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    onClick = { expanded = false; onToggleBlock() }
+                )
+            }
             DropdownMenuItem(
                 text = { Text("Delete") },
                 onClick = { expanded = false; onDelete() },
@@ -393,8 +442,11 @@ fun CallHistoryDetailDialog(
     selectedEntry: CallLogEntry,
     allEntries: List<CallLogEntry>,
     contact: Contact?,
+    isBlocked: Boolean = false,
     onCall: () -> Unit,
     onDeleteEntry: ((CallLogEntry) -> Unit)? = null,
+    onScheduleCallBack: (() -> Unit)? = null,
+    onToggleBlock: (() -> Unit)? = null,
     onOpenContactDetails: (contactId: String, number: String, displayName: String) -> Unit = { _, _, _ -> },
     onOpenStats: (String, String?, List<CallLogEntry>) -> Unit = { _, _, _ -> },
     onDismiss: () -> Unit
@@ -522,7 +574,85 @@ fun CallHistoryDetailDialog(
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(6.dp))
+
+                if (onScheduleCallBack != null || onToggleBlock != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (onScheduleCallBack != null) {
+                            Surface(
+                                onClick = {
+                                    onDismiss()
+                                    onScheduleCallBack()
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Schedule,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Schedule call back",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                            }
+                        }
+                        if (onToggleBlock != null) {
+                            Surface(
+                                onClick = onToggleBlock,
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isBlocked) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                                } else {
+                                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Block,
+                                        contentDescription = null,
+                                        tint = if (isBlocked) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        },
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = if (isBlocked) "Unblock" else "Block number",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (isBlocked) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                } else {
+                    Spacer(Modifier.height(4.dp))
+                }
 
                 // Filter Chips for All / Missed / In / Out
                 Row(

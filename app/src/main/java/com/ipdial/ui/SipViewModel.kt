@@ -25,6 +25,8 @@ import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
 import com.ipdial.AppState
 import com.ipdial.data.model.AudioDeviceMode
+import com.ipdial.data.model.BlockedNumber
+import com.ipdial.data.model.CallBlockMatcher
 import com.ipdial.data.model.CallDirection
 import com.ipdial.data.model.CallLogEntry
 import com.ipdial.data.model.CallSession
@@ -36,6 +38,7 @@ import com.ipdial.data.model.InspectStatus
 import com.ipdial.data.model.KeypadDesign
 import com.ipdial.data.model.RegStatus
 import com.ipdial.data.model.SipAccount
+import com.ipdial.data.model.SpeedDialEntry
 import com.ipdial.data.model.ThemeMode
 import com.ipdial.data.model.Transport
 import com.ipdial.data.model.TurnTransport
@@ -255,6 +258,15 @@ class SipViewModel @JvmOverloads constructor(
     val groupSubsequentCalls: StateFlow<Boolean> = repo.groupSubsequentCalls
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
     val disableProximitySensor: StateFlow<Boolean> = repo.disableProximitySensor
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val speedDials: StateFlow<Map<Int, SpeedDialEntry>> = repo.speedDials
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    val blockedNumbers: StateFlow<List<BlockedNumber>> = repo.blockedNumbers
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val blockUnknownCallers: StateFlow<Boolean> = repo.blockUnknownCallers
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val backupSettings: StateFlow<BackupSettings> = repo.backupSettings
@@ -673,6 +685,57 @@ class SipViewModel @JvmOverloads constructor(
     fun setOpenDialpadAtLaunch(enabled: Boolean) = viewModelScope.launch { repo.setOpenDialpadAtLaunch(enabled) }
     fun setGroupSubsequentCalls(enabled: Boolean) = viewModelScope.launch { repo.setGroupSubsequentCalls(enabled) }
     fun setDisableProximitySensor(disabled: Boolean) = viewModelScope.launch { repo.setDisableProximitySensor(disabled) }
+
+    fun setSpeedDial(digit: Int, label: String, number: String) = viewModelScope.launch {
+        repo.setSpeedDial(digit = digit, label = label, number = number)
+    }
+
+    fun clearSpeedDial(digit: Int) = viewModelScope.launch {
+        repo.removeSpeedDial(digit)
+    }
+
+    fun triggerSpeedDial(digit: Int): Boolean {
+        val entry = speedDials.value[digit] ?: return false
+        Toast.makeText(
+            getApplication(),
+            "Speed dial $digit · ${entry.label}",
+            Toast.LENGTH_SHORT
+        ).show()
+        makeCall(entry.number)
+        return true
+    }
+
+    fun addBlockedNumber(number: String, label: String = "", isPrefix: Boolean = false) {
+        viewModelScope.launch {
+            val added = repo.addBlockedNumber(number = number, label = label, isPrefix = isPrefix)
+            val app = getApplication<Application>()
+            Toast.makeText(
+                app,
+                if (added) "Blocked ${number.trim()}" else "Number is already blocked",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    fun removeBlockedNumber(id: String) = viewModelScope.launch {
+        repo.removeBlockedNumber(id)
+    }
+
+    fun unblockNumber(rawNumber: String) = viewModelScope.launch {
+        repo.unblockNumber(rawNumber)
+        Toast.makeText(getApplication(), "Unblocked $rawNumber", Toast.LENGTH_SHORT).show()
+    }
+
+    fun setBlockUnknownCallers(enabled: Boolean) = viewModelScope.launch {
+        repo.setBlockUnknownCallers(enabled)
+    }
+
+    fun isNumberBlocked(rawNumber: String): Boolean {
+        return CallBlockMatcher.findMatchingRule(
+            rawNumber = rawNumber,
+            blockedList = blockedNumbers.value
+        ) != null
+    }
     
     fun setFontSize(context: Context, multiplier: Float) = viewModelScope.launch { repo.setFontSizeMultiplier(multiplier) }
     fun setAppIcon(context: Context, alias: String) = viewModelScope.launch { repo.setAppIconAlias(alias) }

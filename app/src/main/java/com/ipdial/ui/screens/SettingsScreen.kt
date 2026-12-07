@@ -72,6 +72,8 @@ fun SettingsScreen(
     onNavigateToAbout: () -> Unit = {},
     onNavigateToServerInspector: () -> Unit = {},
     onNavigateToBackup: () -> Unit = {},
+    onNavigateToSpeedDial: () -> Unit = {},
+    onNavigateToBlockedNumbers: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -541,6 +543,27 @@ fun SettingsScreen(
                 )
             }
 
+            item {
+                val speedDials by vm.speedDials.collectAsState()
+                SettingsRow(
+                    icon = Icons.Default.Speed,
+                    title = "Speed Dial (1–9)",
+                    subtitle = if (speedDials.isEmpty()) {
+                        "Assign contacts to keys 1–9 for long-press calling"
+                    } else {
+                        "${speedDials.size} of 9 keys assigned"
+                    },
+                    trailing = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    onClick = { onNavigateToSpeedDial() }
+                )
+            }
+
             // ── Calls ──
             stickyHeader { SettingsSection("Calls") }
             item {
@@ -710,6 +733,30 @@ fun SettingsScreen(
                         )
                     },
                     onClick = { vm.setDisableProximitySensor(!disableProximity) }
+                )
+            }
+
+            item {
+                val blockedNumbers by vm.blockedNumbers.collectAsState()
+                val blockUnknown by vm.blockUnknownCallers.collectAsState()
+                val blockSubtitle = when {
+                    blockedNumbers.isEmpty() && !blockUnknown -> "Block spam numbers, prefixes & hidden callers"
+                    blockedNumbers.isEmpty() && blockUnknown -> "Blocking unknown/hidden callers"
+                    else -> "${blockedNumbers.size} blocked ${if (blockedNumbers.size == 1) "rule" else "rules"}" +
+                        if (blockUnknown) " • Unknown blocked" else ""
+                }
+                SettingsRow(
+                    icon = Icons.Default.Block,
+                    title = "Call Blocking & Spam",
+                    subtitle = blockSubtitle,
+                    trailing = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    onClick = { onNavigateToBlockedNumbers() }
                 )
             }
 

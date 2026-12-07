@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.DisplaySettings
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
@@ -87,6 +89,8 @@ fun AppMenuBottomSheet(
     val accounts by vm.accounts.collectAsState()
     val activeAccount by vm.activeAccount.collectAsState()
     val scheduledCalls by vm.scheduledCalls.collectAsState()
+    val speedDials by vm.speedDials.collectAsState()
+    val blockedNumbers by vm.blockedNumbers.collectAsState()
     val glassMode = LocalGlassMode.current
     val isQuartz = glassMode == GlassMode.Quartz
     val isObsidian = glassMode == GlassMode.Obsidian
@@ -189,7 +193,7 @@ fun AppMenuBottomSheet(
                     tint = Color(0xFF26A69A),
                     onClick = {
                         onDismissRequest()
-                        onNavigate(NavDest.CallScheduler.route)
+                        onNavigate(NavDest.CallScheduler.route())
                     }
                 )
                 MenuGridItem(
@@ -263,6 +267,40 @@ fun AppMenuBottomSheet(
                     onClick = {
                         onDismissRequest()
                         onNavigate(NavDest.DialpadStyle.route)
+                    }
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MenuGridItem(
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("menu_speed_dial"),
+                    icon = Icons.Default.Speed,
+                    title = "Speed Dial",
+                    subtitle = if (speedDials.isEmpty()) "Keys 1–9" else "${speedDials.size}/9 assigned",
+                    tint = Color(0xFF42A5F5),
+                    onClick = {
+                        onDismissRequest()
+                        onNavigate(NavDest.SpeedDial.route)
+                    }
+                )
+                MenuGridItem(
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("menu_call_blocking"),
+                    icon = Icons.Default.Block,
+                    title = "Call Blocking",
+                    subtitle = if (blockedNumbers.isEmpty()) "Spam guard" else "${blockedNumbers.size} blocked",
+                    tint = Color(0xFFEF5350),
+                    onClick = {
+                        onDismissRequest()
+                        onNavigate(NavDest.BlockedNumbers.route)
                     }
                 )
             }

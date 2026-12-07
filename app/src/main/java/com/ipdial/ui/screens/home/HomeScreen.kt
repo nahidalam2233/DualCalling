@@ -5,14 +5,17 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,13 +62,17 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.ipdial.data.model.BlockedNumber
+import com.ipdial.data.model.CallBlockMatcher
 import com.ipdial.data.model.CallLogEntry
+import com.ipdial.data.model.CallTransport
 import com.ipdial.data.model.Contact
 import com.ipdial.data.model.SipAccount
 import com.ipdial.ui.SipViewModel
 import com.ipdial.ui.components.CallStatsDialog
 import com.ipdial.ui.components.ContactItem
 import com.ipdial.ui.components.NumberPickerDialog
+import com.ipdial.ui.screens.cleanDisplayName
 import com.ipdial.ui.screens.cleanUri
 import com.ipdial.ui.theme.GlassMode
 import com.ipdial.ui.theme.LocalGlassMode
@@ -73,6 +81,13 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+
+private enum class HomeCallFilter(val label: String) {
+    ALL("All"),
+    MISSED("Missed"),
+    SIP("SIP"),
+    SIM("SIM")
+}
 
 private data class StatsModalRequest(
     val title: String,
@@ -87,6 +102,7 @@ fun HomeScreen(
     onOpenDrawer: () -> Unit,
     onNavigateToAccounts: () -> Unit = {},
     onEditBeforeCall: (String) -> Unit = {},
+    onScheduleCallBack: (name: String, number: String) -> Unit = { _, _ -> },
     onOpenContactDetails: (contactId: String, number: String, displayName: String) -> Unit = { _, _, _ -> },
     onOpenStats: ((contactId: String, number: String, title: String) -> Unit)? = null
 ) {
@@ -96,7 +112,9 @@ fun HomeScreen(
     val contactsState by vm.contacts.collectAsState()
     val favoriteContacts by vm.favoriteContacts.collectAsState()
     val groupSubsequentCalls by vm.groupSubsequentCalls.collectAsState()
+    val blockedNumbers by vm.blockedNumbers.collectAsState()
     
+    var activeFilter by remember { mutableStateOf(HomeCallFilter.ALL) }
     var activeContactForNumberPicker by remember { mutableStateOf<Contact?>(null) }
     var activeHistoryEntryForDetail by remember { mutableStateOf<CallLogEntry?>(null) }
     var activeStatsRequest by remember { mutableStateOf<StatsModalRequest?>(null) }
@@ -124,14 +142,22 @@ fun HomeScreen(
         map
     }
 
-    val filteredLog = remember(callLog, searchQuery) {
+    val missedCount = remember(callLog) { callLog.count { it.missed } }
+
+    val filteredLog = remember(callLog, searchQuery, activeFilter) {
         val digitsQuery = searchQuery.filter { it.isDigit() }
         callLog.filter { entry ->
+            val matchesFilter = if (searchQuery.isNotBlank()) true else when (activeFilter) {
+                HomeCallFilter.ALL -> true
+                HomeCallFilter.MISSED -> entry.missed
+                HomeCallFilter.SIP -> entry.transport == CallTransport.SIP
+                HomeCallFilter.SIM -> entry.transport == CallTransport.SIM
+            }
             val matchesSearch = searchQuery.isBlank() || 
                 entry.remoteDisplayName.contains(searchQuery, ignoreCase = true) || 
                 entry.remoteUri.contains(searchQuery, ignoreCase = true) ||
                 (digitsQuery.isNotEmpty() && cleanUri(entry.remoteUri).filter { it.isDigit() }.contains(digitsQuery))
-            matchesSearch
+            matchesFilter && matchesSearch
         }
     }
 
@@ -232,6 +258,30 @@ fun HomeScreen(
                         imageVector = Icons.Default.BarChart,
                         contentDescription = "Call statistics",
                         tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+
+        if (searchQuery.isBlank() && callLog.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HomeCallFilter.entries.forEach { filter ->
+                    val label = if (filter == HomeCallFilter.MISSED && missedCount > 0) {
+                        "Missed ($missedCount)"
+                    } else {
+                        filter.label
+                    }
+                    FilterChip(
+                        selected = activeFilter == filter,
+                        onClick = { activeFilter = filter },
+                        label = { Text(label, maxLines = 1, softWrap = false) },
+                        modifier = Modifier.testTag("home_filter_${filter.name.lowercase()}")
                     )
                 }
             }
@@ -439,10 +489,14 @@ fun HomeScreen(
                             showSearchContactsInHistory = showSearchContactsInHistory,
                             contactLookupMap = contactLookupMap,
                             accounts = accounts,
+                            blockedNumbers = blockedNumbers,
+                            activeFilter = activeFilter,
+                            onResetFilter = { activeFilter = HomeCallFilter.ALL },
                             showFavoritesInline = false,
                             onShowNumberPicker = { activeContactForNumberPicker = it },
                             onEntryClick = { activeHistoryEntryForDetail = it },
                             onEditBeforeCall = onEditBeforeCall,
+                            onScheduleCallBack = onScheduleCallBack,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .widthIn(max = 640.dp)
@@ -461,10 +515,14 @@ fun HomeScreen(
                     showSearchContactsInHistory = showSearchContactsInHistory,
                     contactLookupMap = contactLookupMap,
                     accounts = accounts,
+                    blockedNumbers = blockedNumbers,
+                    activeFilter = activeFilter,
+                    onResetFilter = { activeFilter = HomeCallFilter.ALL },
                     showFavoritesInline = true,
                     onShowNumberPicker = { activeContactForNumberPicker = it },
                     onEntryClick = { activeHistoryEntryForDetail = it },
                     onEditBeforeCall = onEditBeforeCall,
+                    onScheduleCallBack = onScheduleCallBack,
                     modifier = if (isWide) {
                         Modifier
                             .align(Alignment.TopCenter)
@@ -492,12 +550,29 @@ fun HomeScreen(
             else contactLookupMap[cleanNumber]
                 ?: (10..13).mapNotNull { l -> if (l < cleanNumber.length) contactLookupMap[cleanNumber.takeLast(l)] else null }.firstOrNull()
         }
+        val rawNumber = cleanUri(entry.remoteUri)
+        val isEntryBlocked = remember(rawNumber, blockedNumbers) {
+            CallBlockMatcher.findMatchingRule(rawNumber, entry.remoteDisplayName, blockedNumbers) != null
+        }
+        val resolvedName = contact?.name?.takeIf { it.isNotBlank() }
+            ?: cleanDisplayName(entry.remoteDisplayName, entry.remoteUri)
         CallHistoryDetailDialog(
             selectedEntry = entry,
             allEntries = callLog,
             contact = contact,
+            isBlocked = isEntryBlocked,
             onCall = { vm.callBack(entry) },
             onDeleteEntry = { target -> vm.deleteCallLogs(listOf(target)) },
+            onScheduleCallBack = {
+                onScheduleCallBack(resolvedName, rawNumber)
+            },
+            onToggleBlock = {
+                if (isEntryBlocked) {
+                    vm.unblockNumber(rawNumber)
+                } else {
+                    vm.addBlockedNumber(number = rawNumber, label = resolvedName)
+                }
+            },
             onOpenContactDetails = onOpenContactDetails,
             onOpenStats = { title, subtitle, entries ->
                 if (onOpenStats != null) {
@@ -542,10 +617,14 @@ private fun HomeLogList(
     showSearchContactsInHistory: Boolean,
     contactLookupMap: Map<String, Contact>,
     accounts: List<SipAccount>,
+    blockedNumbers: List<BlockedNumber>,
+    activeFilter: HomeCallFilter,
+    onResetFilter: () -> Unit,
     showFavoritesInline: Boolean,
     onShowNumberPicker: (Contact) -> Unit,
     onEntryClick: (CallLogEntry) -> Unit,
     onEditBeforeCall: (String) -> Unit,
+    onScheduleCallBack: (name: String, number: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -557,7 +636,7 @@ private fun HomeLogList(
         modifier = modifier,
         contentPadding = PaddingValues(bottom = 12.dp)
     ) {
-        if (showFavoritesInline && searchQuery.isBlank() && favoriteContacts.isNotEmpty()) {
+        if (showFavoritesInline && searchQuery.isBlank() && favoriteContacts.isNotEmpty() && activeFilter == HomeCallFilter.ALL) {
             item {
                 Text(
                     text = "Favorites",
@@ -581,7 +660,26 @@ private fun HomeLogList(
             }
         }
 
-        if (grouped.isEmpty() && searchQuery.isBlank() && favoriteContacts.isEmpty()) {
+        if (grouped.isEmpty() && searchQuery.isBlank() && activeFilter != HomeCallFilter.ALL) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 56.dp, start = 24.dp, end = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "No ${activeFilter.label.lowercase()} calls",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(onClick = onResetFilter) {
+                        Text("Show all calls")
+                    }
+                }
+            }
+        } else if (grouped.isEmpty() && searchQuery.isBlank() && favoriteContacts.isEmpty()) {
             item { EmptyLogPrompt() }
         } else if (showSearchContactsInHistory) {
             if (searchContacts.isEmpty()) {
@@ -634,11 +732,18 @@ private fun HomeLogList(
                             ?: (10..13).mapNotNull { l -> if (l < cleanNumber.length) contactLookupMap[cleanNumber.takeLast(l)] else null }.firstOrNull()
                     }
                     val numberToCopy = cleanUri(entry.remoteUri).filter { it.isDigit() || it == '+' }
+                    val rawNumber = cleanUri(entry.remoteUri)
+                    val isBlocked = remember(rawNumber, blockedNumbers) {
+                        CallBlockMatcher.findMatchingRule(rawNumber, entry.remoteDisplayName, blockedNumbers) != null
+                    }
+                    val callerLabel = contact?.name?.takeIf { it.isNotBlank() }
+                        ?: cleanDisplayName(entry.remoteDisplayName, entry.remoteUri)
                     CallLogItem(
                         entry   = entry,
                         count   = group.count,
                         account = accounts.firstOrNull { it.id == entry.accountId },
                         contact = contact,
+                        isBlocked = isBlocked,
                         onClick = { onEntryClick(entry) },
                         onCall  = { vm.callBack(entry) },
                         onCopy = {
@@ -646,6 +751,17 @@ private fun HomeLogList(
                             Toast.makeText(context, "Number copied", Toast.LENGTH_SHORT).show()
                         },
                         onEdit = { onEditBeforeCall(numberToCopy) },
+                        onScheduleCallBack = {
+                            onScheduleCallBack(callerLabel, rawNumber.ifBlank { numberToCopy })
+                        },
+                        onToggleBlock = {
+                            val targetNum = rawNumber.ifBlank { numberToCopy }
+                            if (isBlocked) {
+                                vm.unblockNumber(targetNum)
+                            } else {
+                                vm.addBlockedNumber(number = targetNum, label = callerLabel)
+                            }
+                        },
                         onDelete = { vm.deleteCallLogs(group.allEntries) }
                     )
                     if (idx < entries.lastIndex) {

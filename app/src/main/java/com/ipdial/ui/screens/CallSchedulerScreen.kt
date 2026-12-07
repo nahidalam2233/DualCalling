@@ -133,6 +133,8 @@ private fun hasExactAlarmPermission(context: Context): Boolean {
 @Composable
 fun CallSchedulerScreen(
     vm: SipViewModel,
+    initialPrefillName: String = "",
+    initialPrefillNumber: String = "",
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -154,8 +156,22 @@ fun CallSchedulerScreen(
         }.sortedByDescending { it.scheduledAtMs }
     }
 
-    var showEditorSheet by remember { mutableStateOf(false) }
-    var editingCall by remember { mutableStateOf<ScheduledCall?>(null) }
+    var showEditorSheet by remember { mutableStateOf(initialPrefillNumber.isNotBlank()) }
+    var editingCall by remember {
+        mutableStateOf<ScheduledCall?>(
+            if (initialPrefillNumber.isNotBlank()) {
+                ScheduledCall(
+                    id = "",
+                    contactName = initialPrefillName,
+                    phoneNumber = initialPrefillNumber,
+                    scheduledAtMs = System.currentTimeMillis() + 15 * 60_000L,
+                    status = ScheduledCallStatus.DISMISSED
+                )
+            } else {
+                null
+            }
+        )
+    }
 
     var canScheduleExact by remember { mutableStateOf(hasExactAlarmPermission(context)) }
     val exactAlarmLauncher = rememberLauncherForActivityResult(

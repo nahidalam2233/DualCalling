@@ -16,11 +16,14 @@ import com.google.gson.JsonElement
 import com.google.gson.reflect.TypeToken
 import com.ipdial.R
 import java.lang.reflect.Type
+import com.ipdial.data.model.BlockedNumber
+import com.ipdial.data.model.CallBlockMatcher
 import com.ipdial.data.model.IncomingCallMode
 import com.ipdial.data.model.KeypadDesign
 import com.ipdial.data.model.PreferredCodec
 import com.ipdial.data.model.RegStatus
 import com.ipdial.data.model.SipAccount
+import com.ipdial.data.model.SpeedDialEntry
 import com.ipdial.data.model.ThemeMode
 import com.ipdial.data.model.TurnTransport
 import com.ipdial.data.model.withSanitizedCodecs
@@ -118,6 +121,9 @@ class AccountRepository(private val context: Context) {
     private val robiLinesKey = stringPreferencesKey("robi_lines_json")
     private val teletalkLinesKey = stringPreferencesKey("teletalk_lines_json")
     private val balanceCardOrderKey = stringPreferencesKey("balance_card_order_json")
+    private val speedDialKey = stringPreferencesKey("speed_dial_json")
+    private val blockedNumbersKey = stringPreferencesKey("blocked_numbers_json")
+    private val blockUnknownCallersKey = booleanPreferencesKey("block_unknown_callers")
 
     val savedLabels: Flow<List<String>> = context.dataStore.data.map { prefs ->
         val json = prefs[savedLabelsKey] ?: "[]"
@@ -241,6 +247,23 @@ class AccountRepository(private val context: Context) {
     val openDialpadAtLaunch: Flow<Boolean> = context.dataStore.data.map { it[openDialpadAtLaunchKey] ?: false }
     val groupSubsequentCalls: Flow<Boolean> = context.dataStore.data.map { it[groupSubsequentCallsKey] ?: true }
     val disableProximitySensor: Flow<Boolean> = context.dataStore.data.map { it[disableProximityKey] ?: false }
+
+    val speedDials: Flow<Map<Int, SpeedDialEntry>> = context.dataStore.data.map { prefs ->
+        val json = prefs[speedDialKey] ?: return@map emptyMap()
+        val type = object : TypeToken<List<SpeedDialEntry>>() {}.type
+        val list: List<SpeedDialEntry> = runCatching { gson.fromJson<List<SpeedDialEntry>>(json, type) }.getOrNull() ?: emptyList()
+        list.filter { it.digit in 1..9 && it.number.isNotBlank() }.associateBy { it.digit }
+    }
+
+    val blockedNumbers: Flow<List<BlockedNumber>> = context.dataStore.data.map { prefs ->
+        val json = prefs[blockedNumbersKey] ?: return@map emptyList()
+        val type = object : TypeToken<List<BlockedNumber>>() {}.type
+        runCatching { gson.fromJson<List<BlockedNumber>>(json, type) }.getOrNull()
+            ?.sortedByDescending { it.createdAtMs }
+            ?: emptyList()
+    }
+
+    val blockUnknownCallers: Flow<Boolean> = context.dataStore.data.map { it[blockUnknownCallersKey] ?: false }
 
     val backupSettings: Flow<BackupSettings> = context.dataStore.data.map { prefs ->
         BackupSettings(
@@ -600,6 +623,79 @@ class AccountRepository(private val context: Context) {
     suspend fun setOpenDialpadAtLaunch(enabled: Boolean) = context.dataStore.edit { it[openDialpadAtLaunchKey] = enabled }
     suspend fun setGroupSubsequentCalls(enabled: Boolean) = context.dataStore.edit { it[groupSubsequentCallsKey] = enabled }
     suspend fun setDisableProximitySensor(disabled: Boolean) = context.dataStore.edit { it[disableProximityKey] = disabled }
+
+    suspend fun setSpeedDial(digit: Int, label: String, number: String) {
+        if (digit !in 1..9) return
+        val cleanNumber = number.trim()
+        if (cleanNumber.isBlank()) {
+            removeSpeedDial(digit)
+            return
+        }
+        val current = speedDials.first().toMutableMap()
+        current[digit] = SpeedDialEntry(
+            digit = digit,
+            label = label.trim().ifBlank { cleanNumber },
+            number = cleanNumber
+        )
+        val sorted = current.values.sortedBy { it.digit }
+        context.dataStore.edit { prefs ->
+            prefs[speedDialKey] = gson.toJson(sorted)
+        }
+    }
+
+    suspend fun removeSpeedDial(digit: Int) {
+        val current = speedDials.first().toMutableMap()
+        if (current.remove(digit) != null) {
+            val sorted = current.values.sortedBy { it.digit }
+            context.dataStore.edit { prefs ->
+                prefs[speedDialKey] = gson.toJson(sorted)
+            }
+        }
+    }
+
+    suspend fun addBlockedNumber(number: String, label: String = "", isPrefix: Boolean = false): Boolean {
+        val trimmed = number.trim()
+        if (trimmed.isBlank()) return false
+        val current = blockedNumbers.first().toMutableList()
+        val alreadyExists = current.any {
+            it.isPrefix == isPrefix && CallBlockMatcher.normalizeNumber(it.number) == CallBlockMatcher.normalizeNumber(trimmed)
+        }
+        if (alreadyExists) return false
+        current.add(
+            0,
+            BlockedNumber(
+                number = trimmed,
+                label = label.trim(),
+                isPrefix = isPrefix,
+                createdAtMs = System.currentTimeMillis()
+            )
+        )
+        context.dataStore.edit { prefs ->
+            prefs[blockedNumbersKey] = gson.toJson(current)
+        }
+        return true
+    }
+
+    suspend fun removeBlockedNumber(id: String) {
+        val current = blockedNumbers.first().filterNot { it.id == id }
+        context.dataStore.edit { prefs ->
+            prefs[blockedNumbersKey] = gson.toJson(current)
+        }
+    }
+
+    suspend fun unblockNumber(rawNumber: String) {
+        val current = blockedNumbers.first()
+        val updated = current.filterNot { CallBlockMatcher.matchesEntry(rawNumber, it) }
+        if (updated.size != current.size) {
+            context.dataStore.edit { prefs ->
+                prefs[blockedNumbersKey] = gson.toJson(updated)
+            }
+        }
+    }
+
+    suspend fun setBlockUnknownCallers(enabled: Boolean) = context.dataStore.edit {
+        it[blockUnknownCallersKey] = enabled
+    }
 
     suspend fun setGlobalRingtone(uri: String?) {
         context.dataStore.edit { prefs ->

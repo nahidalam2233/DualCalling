@@ -291,3 +291,99 @@ data class ServerInspection(
     val startedAtMs: Long = 0L,
     val finishedAtMs: Long = 0L,
 )
+
+// ── Speed Dial & Call Blocking Models ───────────────────────────────
+
+data class SpeedDialEntry(
+    val digit: Int,
+    val label: String,
+    val number: String,
+)
+
+data class BlockedNumber(
+    val id: String = UUID.randomUUID().toString(),
+    val number: String,
+    val label: String = "",
+    val isPrefix: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis(),
+)
+
+object CallBlockMatcher {
+
+    fun normalizeNumber(raw: String): String {
+        val trimmed = raw.trim()
+        val hasPlus = trimmed.startsWith("+")
+        val digits = trimmed.filter { it.isDigit() }
+        if (digits.isEmpty()) return trimmed.lowercase()
+        return if (hasPlus) "+$digits" else digits
+    }
+
+    fun digitsOnly(raw: String): String = raw.filter { it.isDigit() }
+
+    private fun isUnknownCaller(rawNumber: String, displayName: String): Boolean {
+        val candidate = rawNumber.trim().lowercase()
+        val nameCandidate = displayName.trim().lowercase()
+        val unknownTokens = setOf("", "anonymous", "unknown", "private", "restricted", "unavailable", "withheld")
+        val digits = digitsOnly(rawNumber)
+        if (digits.isEmpty() && (candidate in unknownTokens || nameCandidate in unknownTokens)) {
+            return true
+        }
+        return candidate in unknownTokens
+    }
+
+    fun matchesEntry(rawNumber: String, entry: BlockedNumber): Boolean {
+        val targetDigits = digitsOnly(rawNumber)
+        val patternDigits = digitsOnly(entry.number)
+        if (patternDigits.isEmpty()) {
+            val cleanRaw = rawNumber.trim().lowercase()
+            val cleanPat = entry.number.trim().lowercase()
+            if (cleanPat.isEmpty()) return false
+            return if (entry.isPrefix) cleanRaw.startsWith(cleanPat) else cleanRaw == cleanPat
+        }
+        if (targetDigits.isEmpty()) return false
+        if (entry.isPrefix) {
+            if (targetDigits.startsWith(patternDigits)) return true
+            // Handle BD / international prefix variations like +88017 vs 017
+            val strippedTarget = if (targetDigits.startsWith("880") && targetDigits.length > 3) {
+                val rest = targetDigits.removePrefix("880")
+                if (rest.startsWith("0")) rest else "0$rest"
+            } else targetDigits
+            val strippedPattern = if (patternDigits.startsWith("880") && patternDigits.length > 3) {
+                val rest = patternDigits.removePrefix("880")
+                if (rest.startsWith("0")) rest else "0$rest"
+            } else patternDigits
+            return strippedTarget.startsWith(strippedPattern)
+        } else {
+            if (targetDigits == patternDigits) return true
+            if (targetDigits.length >= 10 && patternDigits.length >= 10) {
+                return targetDigits.takeLast(10) == patternDigits.takeLast(10)
+            }
+            return false
+        }
+    }
+
+    fun findMatchingRule(
+        rawNumber: String,
+        displayName: String = "",
+        blockedList: List<BlockedNumber>,
+    ): BlockedNumber? {
+        if (blockedList.isEmpty()) return null
+        return blockedList.firstOrNull { matchesEntry(rawNumber, it) }
+            ?: if (rawNumber.isBlank() && displayName.isNotBlank()) {
+                blockedList.firstOrNull { matchesEntry(displayName, it) }
+            } else null
+    }
+
+    fun isBlocked(
+        rawNumber: String,
+        displayName: String = "",
+        blockedList: List<BlockedNumber>,
+        blockUnknownCallers: Boolean,
+    ): Boolean {
+        if (blockUnknownCallers && isUnknownCaller(rawNumber, displayName)) {
+            return true
+        }
+        return findMatchingRule(rawNumber, displayName, blockedList) != null
+    }
+}
+
