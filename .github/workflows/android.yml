@@ -3,9 +3,14 @@ name: Build Android APK
 on:
   push:
     branches: [ "main" ]
+    paths-ignore:
+      - '**.apk'
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -30,9 +35,13 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug
 
-      - name: Upload Debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: DualCalling-Debug-APK
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
+      - name: Copy APK to Repository Root
+        run: find app/build/outputs/apk/debug -name "*.apk" -exec cp {} ./DualCalling.apk \;
+
+      - name: Commit and Push APK to Main Branch
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add DualCalling.apk
+          git diff --staged --quiet || git commit -m "Update DualCalling.apk [skip ci]"
+          git push
